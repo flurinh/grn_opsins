@@ -232,6 +232,7 @@ interface StructureManifestEntry {
   display_name: string | null;
   species: string | null;
   function: string | null;
+  function_detail: string | null;
   pdb_id: string | null;
 }
 
@@ -249,20 +250,116 @@ interface StructureResponse {
   metadata: CatalogEntry | null;
 }
 
-interface GRNPositionEntry {
+interface GRNFunctionCardEntry {
+  family: string;
+  protein_function: string;
+  protein_example: string;
   grn: string;
-  residue: string | null;
-  label: string;
-  description: string;
+  function: string;
 }
 
 interface GRNCategoryEntry {
   key: string;
   name: string;
   color: string;
-  summary: string;
-  positions: GRNPositionEntry[];
-  relevant_for: string[];
+  protein_function: string;
+  positions: GRNFunctionCardEntry[];
+}
+
+const GRN_CATEGORY_COLORS = [
+  "#0a0a0a",
+  "#7c3aed",
+  "#c81e1e",
+  "#be123c",
+  "#9f1239",
+  "#0e7490",
+  "#d97706",
+  "#057a55",
+  "#1d4ed8",
+  "#4338ca",
+  "#0f766e",
+  "#7e22ce",
+  "#64748b",
+];
+
+function grnCategoryKey(family: string, index: number): string {
+  const slug = family
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
+  return `${slug || "family"}-${index}`;
+}
+
+function groupGrnFunctionCards(cards: GRNFunctionCardEntry[]): GRNCategoryEntry[] {
+  const grouped = new Map<string, GRNFunctionCardEntry[]>();
+  cards.forEach((card) => {
+    const positions = grouped.get(card.family);
+    if (positions) positions.push(card);
+    else grouped.set(card.family, [card]);
+  });
+
+  return Array.from(grouped, ([name, positions], index) => ({
+    key: grnCategoryKey(name, index),
+    name,
+    color: GRN_CATEGORY_COLORS[index % GRN_CATEGORY_COLORS.length],
+    protein_function: Array.from(
+      new Set(positions.map((position) => position.protein_function))
+    ).join(" / "),
+    positions,
+  }));
+}
+
+function normalizeProteinName(value: string): string {
+  return value
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/_model_\d+$/, "")
+    .replace(/[^a-z0-9]/g, "");
+}
+
+function proteinNameMatches(example: string, candidate: string): boolean {
+  const a = normalizeProteinName(example);
+  const b = normalizeProteinName(candidate);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return Math.min(a.length, b.length) >= 5 && (a.startsWith(b) || b.startsWith(a));
+}
+
+function cardMatchesStructures(
+  card: GRNFunctionCardEntry,
+  structures: StructureManifestEntry[]
+): boolean {
+  if (structures.length === 0) return true;
+  const examples = card.protein_example.split("/").map((value) => value.trim());
+  return structures.some((structure) => {
+    const candidates = [
+      structure.structure_id,
+      structure.name,
+      structure.display_name,
+      structure.pdb_id,
+    ].filter((value): value is string => !!value);
+    return examples.some((example) =>
+      candidates.some((candidate) => proteinNameMatches(example, candidate))
+    );
+  });
+}
+
+function categoryMatchesStructures(
+  category: GRNCategoryEntry,
+  structures: StructureManifestEntry[]
+): boolean {
+  return category.positions.some((position) => cardMatchesStructures(position, structures));
+}
+
+function cardResidue(card: GRNFunctionCardEntry): string | null {
+  return card.function.match(/^Residue\s+([A-Z])(?:\d)?\b/)?.[1] || null;
+}
+
+function cardLabel(card: GRNFunctionCardEntry): string {
+  const withoutResidue = card.function.replace(/^Residue\s+[A-Z](?:\d)?(?:\s+\([^)]*\))?[.:]?\s*/, "");
+  const firstSentence = withoutResidue.split(/\.\s/)[0].trim();
+  return firstSentence || card.function;
 }
 
 const FUNCTION_TONES: Record<string, string> = {
@@ -636,7 +733,7 @@ function App() {
       const res = await fetch(`${API_URL}/grn-functions`);
       if (!res.ok) throw new Error("Failed to load GRN function map");
       const data = await res.json();
-      setGrnFunctions(data.categories as GRNCategoryEntry[]);
+      setGrnFunctions(groupGrnFunctionCards(data.cards as GRNFunctionCardEntry[]));
     } catch (e: any) {
       setError(e.message);
     } finally {
@@ -794,16 +891,16 @@ function App() {
           positions: c.positions.filter(
             (p) =>
               p.grn.toLowerCase().includes(q) ||
-              p.label.toLowerCase().includes(q) ||
-              p.description.toLowerCase().includes(q) ||
-              (p.residue || "").toLowerCase().includes(q)
+              p.function.toLowerCase().includes(q) ||
+              p.protein_example.toLowerCase().includes(q) ||
+              p.protein_function.toLowerCase().includes(q)
           ),
         }))
         .filter(
           (c) =>
             c.positions.length > 0 ||
             c.name.toLowerCase().includes(q) ||
-            c.summary.toLowerCase().includes(q)
+            c.protein_function.toLowerCase().includes(q)
         );
     }
     return list;
@@ -1895,6 +1992,14 @@ function StructureView({
     [loadedFunctions]
   );
 
+  const loadedStructures = useMemo(
+    () =>
+      selected
+        .map((id) => manifestById.get(id))
+        .filter((entry): entry is StructureManifestEntry => !!entry),
+    [selected, manifestById]
+  );
+
   // For 2+ loaded structures: map each structure id to its assigned overlay
   // colour (same cycle the viewer effect uses). Drives the in-viewport legend.
   const overlayLegend = useMemo(() => {
@@ -1920,24 +2025,19 @@ function StructureView({
       if (!d) return;
       Object.values(d.residue_grn).forEach((g) => presentInStructures.add(g));
     });
-    const isRelevant = (cat: GRNCategoryEntry) => {
-      if (!cat.relevant_for || cat.relevant_for.length === 0) return true;
-      if (cat.relevant_for.includes("*")) return true;
-      if (loadedFunctions.size === 0) return true;
-      return cat.relevant_for.some((f) => loadedFunctions.has(f));
-    };
     const seen = new Map<
       string,
       { grn: string; label: string; categoryName: string; categoryColor: string }
     >();
     for (const cat of grnFunctions) {
-      if (!isRelevant(cat)) continue;
+      if (!categoryMatchesStructures(cat, loadedStructures)) continue;
       for (const pos of cat.positions) {
+        if (!cardMatchesStructures(pos, loadedStructures)) continue;
         if (!presentInStructures.has(pos.grn)) continue;
         if (!seen.has(pos.grn)) {
           seen.set(pos.grn, {
             grn: pos.grn,
-            label: pos.label,
+            label: cardLabel(pos),
             categoryName: cat.name,
             categoryColor: cat.color,
           });
@@ -1945,31 +2045,26 @@ function StructureView({
       }
     }
     return Array.from(seen.values()).sort((a, b) => grn2float(a.grn) - grn2float(b.grn));
-  }, [grnFunctions, selected, data, loadedFunctions]);
+  }, [grnFunctions, selected, data, loadedStructures]);
 
   // For each selected GRN: list of (category, position) entries from the function
   // map, restricted to categories applicable to any loaded structure's function.
-  type PanelEntry = { grn: string; category: GRNCategoryEntry; position: GRNPositionEntry };
+  type PanelEntry = { grn: string; category: GRNCategoryEntry; position: GRNFunctionCardEntry };
   const panelEntries = useMemo<PanelEntry[]>(() => {
     if (!grnFunctions || selectedGrns.size === 0) return [];
-    const isRelevant = (cat: GRNCategoryEntry) => {
-      if (!cat.relevant_for || cat.relevant_for.length === 0) return true;
-      if (cat.relevant_for.includes("*")) return true;
-      if (loadedFunctions.size === 0) return true; // no structures loaded → show everything
-      return cat.relevant_for.some((f) => loadedFunctions.has(f));
-    };
     const sortedGrns = Array.from(selectedGrns).sort((a, b) => grn2float(a) - grn2float(b));
     const out: PanelEntry[] = [];
     for (const grn of sortedGrns) {
       for (const cat of grnFunctions) {
-        if (!isRelevant(cat)) continue;
+        if (!categoryMatchesStructures(cat, loadedStructures)) continue;
         for (const pos of cat.positions) {
+          if (!cardMatchesStructures(pos, loadedStructures)) continue;
           if (pos.grn === grn) out.push({ grn, category: cat, position: pos });
         }
       }
     }
     return out;
-  }, [grnFunctions, selectedGrns, loadedFunctions]);
+  }, [grnFunctions, selectedGrns, loadedStructures]);
 
   return (
     <>
@@ -2118,12 +2213,13 @@ function StructureView({
               // Group panelEntries by GRN — each group becomes its own card.
               const groups: { grn: string; residue?: string | null; items: PanelEntry[] }[] = [];
               for (const e of panelEntries) {
+                const residue = cardResidue(e.position);
                 const last = groups[groups.length - 1];
                 if (last && last.grn === e.grn) {
                   last.items.push(e);
-                  if (!last.residue && e.position.residue) last.residue = e.position.residue;
+                  if (!last.residue && residue) last.residue = residue;
                 } else {
-                  groups.push({ grn: e.grn, residue: e.position.residue, items: [e] });
+                  groups.push({ grn: e.grn, residue, items: [e] });
                 }
               }
               return groups.map((g) => (
@@ -2141,8 +2237,9 @@ function StructureView({
                         />
                         {it.category.name}
                       </div>
-                      <div className="struct-card-label">{it.position.label}</div>
-                      <p className="struct-card-desc">{it.position.description}</p>
+                      <div className="struct-card-label">{cardLabel(it.position)}</div>
+                      <div className="grnfn-example">Example: {it.position.protein_example}</div>
+                      <p className="struct-card-desc">{it.position.function}</p>
                     </div>
                   ))}
                 </article>
@@ -2162,7 +2259,7 @@ function StructureView({
         onClearGrns={onClearGrns}
         onSetSelectedGrns={onSetSelectedGrns}
         grnFunctions={grnFunctions}
-        loadedFunctions={loadedFunctions}
+        loadedStructures={loadedStructures}
       />
     </>
   );
@@ -2181,7 +2278,7 @@ function GRNSelectionBar({
   onClearGrns,
   onSetSelectedGrns,
   grnFunctions,
-  loadedFunctions,
+  loadedStructures,
 }: {
   grnBar: string[];
   selected: string[];
@@ -2192,26 +2289,21 @@ function GRNSelectionBar({
   onClearGrns: () => void;
   onSetSelectedGrns: React.Dispatch<React.SetStateAction<Set<string>>>;
   grnFunctions: GRNCategoryEntry[] | null;
-  loadedFunctions: Set<string>;
+  loadedStructures: StructureManifestEntry[];
 }) {
   const curatedLabel = useMemo<Record<string, string>>(() => {
     const out: Record<string, string> = {};
     if (!grnFunctions) return out;
-    const isRelevant = (cat: GRNCategoryEntry) => {
-      if (!cat.relevant_for || cat.relevant_for.length === 0) return true;
-      if (cat.relevant_for.includes("*")) return true;
-      if (loadedFunctions.size === 0) return true;
-      return cat.relevant_for.some((f) => loadedFunctions.has(f));
-    };
     for (const cat of grnFunctions) {
-      if (!isRelevant(cat)) continue;
+      if (!categoryMatchesStructures(cat, loadedStructures)) continue;
       for (const pos of cat.positions) {
+        if (!cardMatchesStructures(pos, loadedStructures)) continue;
         if (out[pos.grn]) continue;
-        out[pos.grn] = `${pos.label} · ${cat.name}`;
+        out[pos.grn] = `${cardLabel(pos)} · ${cat.name}`;
       }
     }
     return out;
-  }, [grnFunctions, loadedFunctions]);
+  }, [grnFunctions, loadedStructures]);
 
   const [dragStartIdx, setDragStartIdx] = useState<number | null>(null);
   const [dragCurrentIdx, setDragCurrentIdx] = useState<number | null>(null);
@@ -2438,22 +2530,29 @@ function GRNFunctionsView({
               <span className="grnfn-rule" style={{ background: c.color }} />
               <h2 className="grnfn-card-title">{c.name}</h2>
             </header>
-            <p className="grnfn-summary">{c.summary}</p>
+            {c.protein_function && (
+              <div className="grnfn-meta">
+                <span>{c.protein_function}</span>
+              </div>
+            )}
             <ul className="grnfn-positions">
-              {c.positions.map((p) => (
-                <li key={`${c.key}-${p.grn}-${p.label}`} className="grnfn-position">
+              {c.positions.map((p, index) => {
+                const residue = cardResidue(p);
+                return (
+                <li key={`${c.key}-${p.grn}-${index}`} className="grnfn-position">
                   <div className="grnfn-position-key">
                     <span className="grnfn-grn" style={{ color: c.color }}>
                       {p.grn}
                     </span>
-                    {p.residue && <span className="grnfn-residue">{p.residue}</span>}
+                    {residue && <span className="grnfn-residue">{residue}</span>}
                   </div>
                   <div className="grnfn-position-body">
-                    <span className="grnfn-label">{p.label}</span>
-                    <span className="grnfn-description">{p.description}</span>
+                    <span className="grnfn-example">Example: {p.protein_example}</span>
+                    <span className="grnfn-description">{p.function}</span>
                   </div>
                 </li>
-              ))}
+                );
+              })}
             </ul>
           </article>
         ))}

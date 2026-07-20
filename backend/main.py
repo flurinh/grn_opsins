@@ -27,6 +27,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 import protos
+from grn_cards import load_grn_function_cards
 from protos.processing.grn.grn_utils import (
     GRNConfigManager,
     get_seq,
@@ -39,6 +40,7 @@ from protos.processing.grn.grn_table_utils import (
     expand_annotation,
     init_row_from_alignment,
 )
+from protos.processing.grn import grn_table_utils as _grn_table_utils
 from protos.processing.sequence.seq_alignment import (
     init_aligner,
     align_blosum62,
@@ -51,8 +53,29 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 #   Reference data & annotator setup
 # ---------------------------------------------------------------------------
-REFERENCE_CSV = Path(protos.__file__).parent / "reference_data" / "grn" / "reference" / "type_I.csv"
+GRN_DATA_DIR = Path(protos.__file__).parent / "reference_data" / "grn"
+REFERENCE_CSV = GRN_DATA_DIR / "reference" / "type_I_opsins.csv"
 PROTEIN_FAMILY = "mo"
+
+
+class _BundledGRNPaths:
+    """Point Protos' config loader at the reference data bundled in the image."""
+
+    def get_processor_path(self, processor_type: str) -> str:
+        if processor_type != "grn":
+            raise ValueError(f"Unsupported processor type: {processor_type}")
+        return str(GRN_DATA_DIR)
+
+
+class _BundledGRNConfigManager(GRNConfigManager):
+    def __init__(self):
+        super().__init__(paths=_BundledGRNPaths())
+
+
+# expand_annotation() constructs its config manager internally. Keep that call
+# on the same package-local bundle instead of Protos' global data installer.
+_grn_table_utils.GRNConfigManager = _BundledGRNConfigManager
+
 
 # Aligned-structures bundle (Zenodo 20328414, baked into image at /app/data/mogrn_annotated_aligned/)
 ALIGNED_DIR = Path(__file__).parent / "data" / "mogrn_annotated_aligned"
@@ -274,7 +297,7 @@ class GRNAnnotator:
         self.aligner = init_aligner()
 
         # Pre-compute strict GRN positions
-        config = GRNConfigManager()
+        config = _BundledGRNConfigManager()
         grn_config_strict = config.get_config(protein_family=PROTEIN_FAMILY, strict=True)
         self.grns_str_strict = []
         if grn_config_strict:
@@ -495,24 +518,17 @@ class CatalogResponse(BaseModel):
     entries: List[CatalogEntry]
 
 
-class GRNPosition(BaseModel):
+class GRNFunctionCard(BaseModel):
+    family: str
+    protein_function: str
+    protein_example: str
     grn: str
-    residue: Optional[str] = None
-    label: str
-    description: str
-
-
-class GRNCategory(BaseModel):
-    key: str
-    name: str
-    color: str
-    summary: str
-    positions: List[GRNPosition]
-    relevant_for: List[str] = []
+    function: str
 
 
 class GRNFunctionsResponse(BaseModel):
-    categories: List[GRNCategory]
+    source: str
+    cards: List[GRNFunctionCard]
 
 
 
@@ -525,6 +541,7 @@ class StructureManifestEntry(BaseModel):
     display_name: Optional[str] = None
     species: Optional[str] = None
     function: Optional[str] = None
+    function_detail: Optional[str] = None
     pdb_id: Optional[str] = None
 
 
@@ -620,6 +637,7 @@ def _load_structure_manifest() -> List["StructureManifestEntry"]:
             display_name=(meta.display_name if meta else None),
             species=(meta.species if meta else None),
             function=(meta.function if meta else None),
+            function_detail=(meta.function_detail if meta else None),
             pdb_id=(meta.pdb_id if meta else (sid.upper() if stype == "experimental" else None)),
         ))
     _structures_manifest_cache = out
@@ -758,14 +776,27 @@ def get_structure(structure_id: str):
     )
 
 
-GRN_FUNCTIONS_PATH = Path(__file__).parent / "data" / "grn_functions.json"
+GRN_FUNCTIONS_PATH = Path(__file__).parent / "data" / "grn_function_cards_v2.csv"
+GRN_FUNCTIONS_SOURCE = "grn_function_cards_v2_ST1_UTF8_HEK2.xlsx"
 
 
 @app.get("/grn-functions", response_model=GRNFunctionsResponse)
 def get_grn_functions():
     try:
-        with open(GRN_FUNCTIONS_PATH) as f:
-            return json.load(f)
+        cards = load_grn_function_cards(GRN_FUNCTIONS_PATH)
+        return {
+            "source": GRN_FUNCTIONS_SOURCE,
+            "cards": [
+                {
+                    "family": card["family"],
+                    "protein_function": card["protein function"],
+                    "protein_example": card["protein example"],
+                    "grn": card["grn"],
+                    "function": card["function"],
+                }
+                for card in cards
+            ],
+        }
     except FileNotFoundError:
         raise HTTPException(status_code=503, detail="GRN function map not bundled with backend")
     except Exception as e:

@@ -27,15 +27,24 @@ RUN apt-get update && \
 
 WORKDIR /app
 
-# Install protos from git
-COPY requirements.txt .
+# Install backend dependencies.
+COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Clone and install protos
-RUN pip install --no-cache-dir git+https://github.com/flurinh/protos.git
+# Use the checked-out core Protos package. The backend only needs its GRN and
+# sequence-processing modules; cloning the remote repository recursively also
+# attempts to fetch unrelated private model submodules.
+COPY protos/src/protos ./protos
+COPY backend/protos_minimal_init.py ./protos/__init__.py
+COPY backend/protos_minimal_init.py ./protos/processing/__init__.py
+COPY backend/protos_minimal_init.py ./protos/processing/grn/__init__.py
+COPY backend/protos_minimal_init.py ./protos/processing/sequence/__init__.py
+COPY backend/protos_minimal_init.py ./protos/io/__init__.py
+COPY backend/protos_minimal_init.py ./protos/analysis/__init__.py
 
-COPY main.py .
-COPY data/ ./data/
+COPY backend/main.py .
+COPY backend/grn_cards.py .
+COPY backend/data/ ./data/
 
 EXPOSE 8000
 
