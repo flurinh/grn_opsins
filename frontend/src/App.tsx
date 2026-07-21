@@ -2324,7 +2324,6 @@ function StructureView({
                         {it.category.name}
                       </div>
                       <div className="struct-card-label">{cardLabel(it.position)}</div>
-                      <div className="grnfn-example">Example: {it.position.protein_example}</div>
                       <p className="struct-card-desc">{it.position.function}</p>
                     </div>
                   ))}
@@ -2574,6 +2573,17 @@ function GRNFunctionsView({
   onQuery: (q: string) => void;
   onOpenStructure: (proteinExample: string, grn: string) => void;
 }) {
+  const [expandedExamples, setExpandedExamples] = useState<Set<string>>(new Set());
+
+  const toggleExamples = (key: string) => {
+    setExpandedExamples((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
   return (
     <>
       <div className="grnfn-controls">
@@ -2626,6 +2636,14 @@ function GRNFunctionsView({
             <ul className="grnfn-positions">
               {c.positions.map((p, index) => {
                 const residue = cardResidue(p);
+                const exampleKey = `${c.key}:${p.grn}:${index}`;
+                const examples = p.protein_example
+                  .split("/")
+                  .map((example) => example.trim())
+                  .filter(Boolean);
+                const expanded = expandedExamples.has(exampleKey);
+                const visibleExamples = expanded ? examples : examples.slice(0, 5);
+                const hiddenCount = examples.length - 5;
                 return (
                 <li key={`${c.key}-${p.grn}-${index}`} className="grnfn-position">
                   <div className="grnfn-position-key">
@@ -2643,14 +2661,34 @@ function GRNFunctionsView({
                   <div className="grnfn-position-body">
                     <span className="grnfn-example">
                       Example:{" "}
-                      <button
-                        type="button"
-                        className="grnfn-example-link"
-                        onClick={() => onOpenStructure(p.protein_example, p.grn)}
-                        title={`Open ${p.protein_example} at GRN ${p.grn}`}
-                      >
-                        {p.protein_example}
-                      </button>
+                      {visibleExamples.map((example, exampleIndex) => (
+                        <React.Fragment key={`${exampleKey}:${exampleIndex}:${example}`}>
+                          {exampleIndex > 0 && <span className="grnfn-example-separator"> / </span>}
+                          <button
+                            type="button"
+                            className="grnfn-example-link"
+                            onClick={() => onOpenStructure(example, p.grn)}
+                            title={`Open ${example} at GRN ${p.grn}`}
+                          >
+                            {example}
+                          </button>
+                        </React.Fragment>
+                      ))}
+                      {hiddenCount > 0 && (
+                        <button
+                          type="button"
+                          className="grnfn-example-expand"
+                          onClick={() => toggleExamples(exampleKey)}
+                          aria-expanded={expanded}
+                          aria-label={
+                            expanded
+                              ? "Show fewer examples"
+                              : `Show ${hiddenCount} more example${hiddenCount === 1 ? "" : "s"}`
+                          }
+                        >
+                          {expanded ? "[−]" : "[+]"}
+                        </button>
+                      )}
                     </span>
                     <span className="grnfn-description">{p.function}</span>
                   </div>

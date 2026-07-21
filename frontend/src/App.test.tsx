@@ -239,7 +239,7 @@ test('opens GRN examples in the structure viewer with that GRN selected', async 
             {
               family: 'Anion Channel',
               protein_function: 'Light-gated anion channel',
-              protein_example: 'GtACR2',
+              protein_example: 'GtACR2 / Example2 / Example3 / Example4 / Example5 / Example6',
               grn: '1.50',
               function: 'Residue G anchors the helix.',
             },
@@ -265,9 +265,16 @@ test('opens GRN examples in the structure viewer with that GRN selected', async 
 
   render(<App />);
   fireEvent.click(screen.getByRole('button', { name: 'GRN Overview' }));
+  await screen.findByRole('button', { name: 'Example5' });
+  expect(screen.queryByRole('button', { name: 'Example6' })).not.toBeInTheDocument();
+  const expand = screen.getByRole('button', { name: 'Show 1 more example' });
+  expect(expand).toHaveTextContent('[+]');
+  fireEvent.click(expand);
+  expect(screen.getByRole('button', { name: 'Example6' })).toBeInTheDocument();
   const example = await screen.findByRole('button', { name: 'GtACR2' });
   fireEvent.click(example);
 
   expect(await screen.findByText(/1 selected/)).toBeInTheDocument();
   expect(screen.getByRole('button', { name: 'Structure' })).toHaveClass('active');
+  expect(screen.queryByText(/^Example:/)).not.toBeInTheDocument();
 });
