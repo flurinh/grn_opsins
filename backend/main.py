@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
+import numpy as np
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -64,6 +65,7 @@ GROUNDTRUTH_DOI = "10.5281/zenodo.21473640"
 REFERENCE_CSV = GROUNDTRUTH_DIR / "grn_reference.csv"
 GRN_CONFIG_JSON = GROUNDTRUTH_DIR / "grn_config.json"
 PROTEIN_FAMILY = "mo"
+STRUCTURE_ALIGNMENT_REFERENCE = "7bmh"
 
 
 class _BundledGRNConfigManager(GRNConfigManager):
@@ -126,6 +128,8 @@ def _load_catalog() -> List["CatalogEntry"]:
         long_name = _coerce(row.get("name"), str)
         if not short:
             raise ValueError("Canonical property row has no short_name")
+        pdb_id = _coerce(row.get("pdb_id"), str)
+        method = _coerce(row.get("method"), str) or "Modelled"
         entry = CatalogEntry(
             name=short,
             display_name=long_name,
@@ -133,8 +137,8 @@ def _load_catalog() -> List["CatalogEntry"]:
             domain=_coerce(row.get("domain"), str),
             function=_coerce(row.get("function"), str),
             function_detail=_coerce(row.get("function_detail"), str),
-            pdb_id=_coerce(row.get("pdb_id"), str),
-            method=_coerce(row.get("method"), str),
+            pdb_id=pdb_id,
+            method=method,
             resolution=_coerce(row.get("resolution"), float),
             reference=_coerce(row.get("reference"), str),
             reference_year=_coerce(row.get("reference_year"), int),
@@ -360,8 +364,31 @@ class GRNAnnotator:
         result.sort(key=lambda x: x["position"])
         return result
 
+    def annotate_with_reference(
+        self,
+        query_seq: str,
+        query_name: str = "query",
+        best_match: Optional[str] = None,
+    ) -> Tuple[List[dict], str]:
+        """Annotate a sequence and return the reference used for alignment."""
+        clean_seq = query_seq.strip().replace("-", "").replace(" ", "").replace("\n", "")
+        if not clean_seq or len(clean_seq) < 10:
+            raise ValueError("Sequence too short (min 10 residues)")
+        alignment_reference = best_match or self._find_best_match_single(clean_seq)
+        return (
+            self.annotate(clean_seq, query_name, best_match=alignment_reference),
+            alignment_reference,
+        )
+
     def annotate_batch(self, sequences: Dict[str, str]) -> Dict[str, List[dict]]:
         """Annotate multiple sequences with MMseqs2 search + parallel expansion."""
+        outcomes = self.annotate_batch_with_references(sequences)
+        return {name: annotations for name, (annotations, _) in outcomes.items()}
+
+    def annotate_batch_with_references(
+        self, sequences: Dict[str, str]
+    ) -> Dict[str, Tuple[List[dict], str]]:
+        """Annotate sequences and retain each selected alignment reference."""
         clean = {n: s.strip().replace("-", "").replace(" ", "").replace("\n", "")
                  for n, s in sequences.items()}
 
@@ -370,12 +397,12 @@ class GRNAnnotator:
         logger.info(f"MMseqs2 matched {len(matches)}/{len(clean)} sequences")
 
         # Annotate in parallel
-        results: Dict[str, List[dict]] = {}
+        results: Dict[str, Tuple[List[dict], str]] = {}
         with ThreadPoolExecutor(max_workers=min(8, len(clean))) as pool:
             futures = {}
             for name, seq in clean.items():
                 best = matches.get(name)
-                futures[pool.submit(self._safe_annotate, seq, name, best)] = name
+                futures[pool.submit(self._safe_annotate_with_reference, seq, name, best)] = name
 
             for future in as_completed(futures):
                 name = futures[future]
@@ -383,13 +410,19 @@ class GRNAnnotator:
                     results[name] = future.result()
                 except Exception as e:
                     logger.warning(f"Failed {name}: {e}")
-                    results[name] = []
+                    results[name] = ([], "")
 
         return results
 
     def _safe_annotate(self, seq: str, name: str, best_match: Optional[str]) -> List[dict]:
         """Wrapper that catches exceptions for thread pool."""
         return self.annotate(seq, name, best_match=best_match)
+
+    def _safe_annotate_with_reference(
+        self, seq: str, name: str, best_match: Optional[str]
+    ) -> Tuple[List[dict], str]:
+        """Thread-pool wrapper that also preserves alignment provenance."""
+        return self.annotate_with_reference(seq, name, best_match=best_match)
 
     def _find_best_match_single(self, query_seq: str) -> str:
         """Find best ref for a single query. Uses MMseqs2 if available, else pairwise."""
@@ -422,6 +455,7 @@ class GRNAnnotator:
         used_idx = [
             i for i, col in enumerate(self.grn_table.columns)
             if (self.grn_table[col] != "-").sum() > threshold
+            or self.canonical_columns[i] == "5.451"
         ]
         used_cols_orig = [self.grn_table.columns[i] for i in used_idx]
         used_cols_canon = [self.canonical_columns[i] for i in used_idx]
@@ -478,6 +512,7 @@ class ResidueAnnotation(BaseModel):
 class AnnotateResponse(BaseModel):
     name: str
     sequence_length: int
+    alignment_reference: str
     annotations: List[ResidueAnnotation]
     columns: List[str]
     values: List[str]
@@ -656,6 +691,61 @@ def _atom_pdb_line(serial, atom_name, res_name3l, chain, resnum, x, y, z, occ, b
     )
 
 
+def _helix_ca_by_grn(frame: pd.DataFrame) -> pd.DataFrame:
+    """Return one C-alpha coordinate per curated transmembrane GRN."""
+
+    mask = (
+        frame["atom_name"].astype(str).eq("CA")
+        & frame["grn"].astype(str).str.match(r"^[1-7]\.")
+    )
+    anchors = frame.loc[mask, ["grn", "x", "y", "z"]].drop_duplicates("grn")
+    return anchors.set_index("grn")[["x", "y", "z"]].astype(float)
+
+
+@lru_cache(maxsize=1)
+def _alignment_reference_anchors() -> pd.DataFrame:
+    """Load helix anchors from the canonical cached global reference."""
+
+    path = ALIGNED_STRUCTURES / f"{STRUCTURE_ALIGNMENT_REFERENCE}.csv.gz"
+    with gzip.open(path, "rt") as handle:
+        frame = pd.read_csv(handle, dtype=str, keep_default_na=False)
+    return _helix_ca_by_grn(frame)
+
+
+def _align_cached_structure(frame: pd.DataFrame, structure_id: str) -> pd.DataFrame:
+    """Place a canonical cached structure in the shared 7BMH coordinate frame."""
+
+    if structure_id.casefold() == STRUCTURE_ALIGNMENT_REFERENCE.casefold():
+        return frame
+    mobile = _helix_ca_by_grn(frame)
+    reference = _alignment_reference_anchors()
+    common = mobile.index.intersection(reference.index)
+    if len(common) < 20:
+        raise ValueError(
+            f"Structure {structure_id} has only {len(common)} shared helix GRNs "
+            f"with alignment reference {STRUCTURE_ALIGNMENT_REFERENCE}"
+        )
+
+    mobile_xyz = mobile.loc[common].to_numpy()
+    reference_xyz = reference.loc[common].to_numpy()
+    mobile_center = mobile_xyz.mean(axis=0)
+    reference_center = reference_xyz.mean(axis=0)
+    u, _, vt = np.linalg.svd(
+        (mobile_xyz - mobile_center).T @ (reference_xyz - reference_center)
+    )
+    rotation = vt.T @ u.T
+    if np.linalg.det(rotation) < 0:
+        vt[-1, :] *= -1
+        rotation = vt.T @ u.T
+
+    coordinates = frame[["x", "y", "z"]].astype(float).to_numpy()
+    aligned = (coordinates - mobile_center) @ rotation.T + reference_center
+    result = frame.copy()
+    for index, column in enumerate(("x", "y", "z")):
+        result[column] = aligned[:, index]
+    return result
+
+
 @lru_cache(maxsize=1)
 def _reference_residue_lookup() -> Dict[str, Dict[str, str]]:
     """Return canonical one-letter residues keyed by structure and GRN."""
@@ -689,6 +779,7 @@ def _load_structure(structure_id: str) -> Tuple[str, Dict[int, str], Dict[str, S
         # all-numeric structure such as 9JWS as floats and silently loses the
         # labels (1.50 -> 1.5).
         df = pd.read_csv(fh, dtype=str, keep_default_na=False)
+    df = _align_cached_structure(df, structure_id)
     reference_residues = _reference_residue_lookup()
     if structure_id not in reference_residues:
         raise ValueError(f"Structure {structure_id} has no canonical GRN reference row")
@@ -697,6 +788,15 @@ def _load_structure(structure_id: str) -> Tuple[str, Dict[int, str], Dict[str, S
     res_to_grn: Dict[int, str] = {}
     grn_to_residue: Dict[str, StructureGRNResidue] = {}
     for _, row in df.iterrows():
+        group = str(row.get("group", "ATOM")).upper()
+        res3 = str(row.get("res_name3l") or "UNK").upper()
+        grn = str(row.get("grn", "")).strip()
+        # The browser scene deliberately contains only polymer residues and
+        # retinal. Some modified protein residues are encoded as HETATM, so a
+        # GRN assignment takes precedence. Unannotated waters, ions, detergents,
+        # and other co-crystallized ligands are excluded.
+        if group == "HETATM" and res3 != "RET" and not grn:
+            continue
         canonical_resnum = pd.to_numeric(row.get("auth_seq_id"), errors="coerce")
         if pd.isna(canonical_resnum):
             # Unaligned construct tags deliberately have no canonical source
@@ -704,16 +804,14 @@ def _load_structure(structure_id: str) -> Tuple[str, Dict[int, str], Dict[str, S
             continue
         serial = int(row["atom_id"])
         atom_name = str(row["atom_name"])
-        res3 = str(row["res_name3l"]) if not pd.isna(row.get("res_name3l")) else "UNK"
         chain = str(row.get("auth_chain_id") or "A")
         resnum = int(canonical_resnum)
         x = float(row["x"]); y = float(row["y"]); z = float(row["z"])
         occ = float(row.get("occupancy") or 1.0) if not pd.isna(row.get("occupancy")) else 1.0
         bfac = float(row.get("b_factor") or 0.0) if not pd.isna(row.get("b_factor")) else 0.0
         element = str(row.get("element") or atom_name[:1])
-        is_het = str(row.get("group", "ATOM")).upper() == "HETATM"
+        is_het = group == "HETATM"
         lines.append(_atom_pdb_line(serial, atom_name, res3, chain, resnum, x, y, z, occ, bfac, element, is_het))
-        grn = str(row.get("grn", "")).strip()
         if grn:
             res_to_grn[resnum] = grn
             if grn not in grn_to_residue:
@@ -836,11 +934,12 @@ def get_grn_functions():
 def annotate(req: AnnotateRequest):
     try:
         annotator = get_annotator()
-        result = annotator.annotate(req.sequence, req.name)
+        result, alignment_reference = annotator.annotate_with_reference(req.sequence, req.name)
         seq_len = len(req.sequence.strip().replace("-", "").replace(" ", "").replace("\n", ""))
         return AnnotateResponse(
             name=req.name,
             sequence_length=seq_len,
+            alignment_reference=alignment_reference,
             annotations=result,
             columns=list(annotator.canonical_columns),
             values=annotator.to_row(result),
@@ -871,15 +970,16 @@ async def annotate_fasta(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Maximum 500 sequences per upload")
 
     annotator = get_annotator()
-    batch_results = annotator.annotate_batch(sequences)
+    batch_results = annotator.annotate_batch_with_references(sequences)
 
     results = []
     for name in sequences:
-        annotations = batch_results.get(name, [])
+        annotations, alignment_reference = batch_results.get(name, ([], ""))
         seq_len = len(sequences[name].replace("-", "").replace(" ", ""))
         results.append(AnnotateResponse(
             name=name,
             sequence_length=seq_len,
+            alignment_reference=alignment_reference,
             annotations=annotations,
             columns=list(annotator.canonical_columns),
             values=annotator.to_row(annotations),

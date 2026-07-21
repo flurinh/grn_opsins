@@ -190,6 +190,55 @@ button, input, textarea, select {
   margin-bottom: 56px;
 }
 
+.annotation-section {
+  border-top: 1px solid var(--line);
+  padding-top: 32px;
+}
+
+.annotation-heading {
+  margin-bottom: 20px;
+}
+
+.annotation-kicker {
+  display: block;
+  margin-bottom: 5px;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.annotation-heading h2 {
+  margin: 0 0 6px;
+  font-size: 20px;
+  font-weight: 500;
+}
+
+.annotation-heading p {
+  max-width: 720px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.annotation-summary {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  margin-top: 16px;
+  padding: 12px 14px;
+  border-left: 2px solid var(--ink);
+  background: #fff;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.annotation-summary strong { color: var(--ink); }
+.annotation-summary code { color: var(--ink); }
+
 .input-actions {
   display: flex;
   align-items: center;
@@ -362,6 +411,18 @@ button, input, textarea, select {
   flex-wrap: wrap;
 }
 
+.reference-function-controls {
+  display: flex;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.reference-download-row {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 14px;
+}
+
 .warn { color: var(--accent); }
 
 /* ── Single-sequence horizontal row ── */
@@ -445,12 +506,14 @@ button, input, textarea, select {
 }
 
 .grn-table thead {
-  position: sticky;
-  top: 0;
-  z-index: 2;
+  position: relative;
+  z-index: 4;
 }
 
 .grn-table th {
+  position: sticky;
+  top: 0;
+  z-index: 4;
   background: var(--paper);
   border-bottom: 1px solid var(--line-2);
   padding: 0;
@@ -497,7 +560,7 @@ button, input, textarea, select {
   background: none;
   border: none;
   padding: 0;
-  color: var(--ink);
+  color: inherit;
   cursor: pointer;
   border-bottom: 1px solid var(--line-2);
   transition: border-color 120ms ease;
@@ -515,7 +578,8 @@ button, input, textarea, select {
 }
 
 thead .sticky-col {
-  z-index: 3;
+  top: 0;
+  z-index: 6;
   background: var(--paper);
 }
 
@@ -532,6 +596,34 @@ thead .sticky-col {
 .grn-table tbody tr:hover td { filter: brightness(0.97); }
 .grn-table tbody tr:hover td.gap { background: var(--paper-deep) !important; }
 .grn-table tbody tr:hover .sticky-col { background: var(--paper-deep) !important; }
+
+.grn-table-row-query td {
+  border-top: 2px solid var(--ink);
+  border-bottom-color: var(--line-2);
+}
+
+.grn-table-row-query .grn-table-name-col {
+  background: #fff;
+  font-weight: 600;
+}
+
+.grn-table-row-query:hover .grn-table-name-col {
+  background: var(--paper-deep) !important;
+}
+
+.grn-table-row-alignment-reference td {
+  border-bottom: 2px solid var(--line-2);
+}
+
+.grn-table-row-alignment-reference .grn-table-name-col {
+  background: var(--paper-deep);
+  color: var(--ink-2);
+  font-size: 11px;
+}
+
+.grn-table-row-alignment-reference .grn-table-name-link {
+  color: inherit;
+}
 
 /* ── Amino acid legend ── */
 
@@ -649,6 +741,36 @@ thead .sticky-col {
   white-space: nowrap;
 }
 .catalog-table th.num { text-align: right; }
+
+.catalog-sort-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.catalog-table th.num .catalog-sort-button { justify-content: flex-end; }
+
+.catalog-sort-button:hover,
+.catalog-sort-button:focus-visible {
+  color: var(--ink);
+  outline: none;
+}
+
+.catalog-sort-indicator {
+  min-width: 9px;
+  color: var(--muted-2);
+  font-size: 11px;
+}
 
 .catalog-table td {
   padding: 10px 14px;

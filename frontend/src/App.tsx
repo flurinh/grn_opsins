@@ -48,6 +48,7 @@ interface ResidueAnnotation {
 interface AnnotateResponse {
   name: string;
   sequence_length: number;
+  alignment_reference: string;
   annotations: ResidueAnnotation[];
   columns: string[];
   values: string[];
@@ -80,6 +81,12 @@ interface ReferenceRow {
 interface ReferenceTable {
   columns: string[];
   rows: ReferenceRow[];
+}
+
+interface CombinedReferenceRow extends ReferenceRow {
+  key: string;
+  sourceName: string;
+  kind: "query" | "alignment-reference" | "canonical";
 }
 
 // ---------------------------------------------------------------------------
@@ -206,13 +213,15 @@ function refRowDisplayName(r: ReferenceRow): string {
 
 function regionBg(grn: string): string {
   const sec = sectionForGrn(grn);
-  if (!sec) return "transparent";
-  // Parse hex color to rgba with low alpha
+  if (!sec) return "#ffffff";
+  // Blend the region tint into white so sticky headers remain fully opaque;
+  // translucent backgrounds allow scrolled residue values to show through.
   const c = sec.color;
   const r = parseInt(c.slice(1, 3), 16);
   const g = parseInt(c.slice(3, 5), 16);
   const b = parseInt(c.slice(5, 7), 16);
-  return `rgba(${r},${g},${b},0.08)`;
+  const blend = (channel: number) => Math.round(255 * 0.92 + channel * 0.08);
+  return `rgb(${blend(r)},${blend(g)},${blend(b)})`;
 }
 
 const EXAMPLE_BR =
@@ -221,7 +230,7 @@ const EXAMPLE_BR =
   "WAISTAAMLYILYVLFFGFTSKAESMRPEVASTFKVLRNVTVVLWSAYPVVWLIGSEGAGIVPLNIETLLFMVLDV" +
   "SAKVGFGLILLRSRAIFGEAEAPEPSAGDGAAATSD";
 
-type Tab = "annotate" | "reference" | "catalog" | "grn" | "structure";
+type Tab = "reference" | "catalog" | "grn" | "structure";
 
 interface StructureManifestEntry {
   structure_id: string;
@@ -369,6 +378,8 @@ const FUNCTION_TONES: Record<string, string> = {
   "Anion Channel": "#1d4ed8",
   "Cation Channel": "#7c3aed",
   "Sensor / Regulatory": "#057a55",
+  "Regulator of fused domain": "#057a55",
+  "Signal Activator": "#be123c",
   "Unknown": "#8a8780",
 };
 
@@ -446,7 +457,6 @@ function App() {
 
   // Annotate state
   const [sequence, setSequence] = useState("");
-  const [singleResult, setSingleResult] = useState<AnnotateResponse | null>(null);
   const [batchResults, setBatchResults] = useState<AnnotateResponse[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -456,7 +466,7 @@ function App() {
   // Reference state
   const [refTable, setRefTable] = useState<ReferenceTable | null>(null);
   const [refLoading, setRefLoading] = useState(false);
-  const [refAddCount, setRefAddCount] = useState(0);
+  const [referenceFunction, setReferenceFunction] = useState<string | null>(null);
 
   // Catalog state
   const [catalog, setCatalog] = useState<CatalogEntry[] | null>(null);
@@ -488,10 +498,6 @@ function App() {
   const [selectedStructures, setSelectedStructures] = useState<string[]>(["1c3w"]);
   const [structureLoadingIds, setStructureLoadingIds] = useState<Set<string>>(new Set());
   const [selectedGrns, setSelectedGrns] = useState<Set<string>>(new Set());
-
-  useEffect(() => {
-    setRefAddCount(0);
-  }, [batchResults]);
 
   const toggleSection = useCallback((key: string) => {
     setHiddenSections((prev) => {
@@ -525,7 +531,6 @@ function App() {
     }
     setLoading(true);
     setError(null);
-    setSingleResult(null);
     setBatchResults([]);
     setProgress("Aligning...");
 
@@ -543,7 +548,6 @@ function App() {
         throw new Error(d.detail || `Server error ${res.status}`);
       }
       const data: AnnotateResponse = await res.json();
-      setSingleResult(data);
       setBatchResults([data]);
     } catch (e: any) {
       setError(e.message || "Unknown error");
@@ -561,7 +565,6 @@ function App() {
     if (!file) return;
     setLoading(true);
     setError(null);
-    setSingleResult(null);
     setBatchResults([]);
     setProgress(`Uploading ${file.name}...`);
 
@@ -580,9 +583,6 @@ function App() {
       const data = await res.json();
       const results: AnnotateResponse[] = data.results;
       setBatchResults(results);
-      if (results.length === 1) {
-        setSingleResult(results[0]);
-      }
     } catch (e: any) {
       setError(e.message || "Unknown error");
     } finally {
@@ -638,37 +638,75 @@ function App() {
     setRefLoading(false);
   }, [refTable, fetchReference]);
 
-  const addToReference = useCallback(async () => {
-    if (batchResults.length === 0) return;
-    let table = refTable;
-    if (!table) {
-      setRefLoading(true);
-      table = await fetchReference();
-      setRefLoading(false);
-      if (!table) return;
-    }
+  const referenceFunctions = useMemo(() => {
+    if (!refTable) return [];
+    return Array.from(
+      new Set(
+        refTable.rows
+          .map((row) => row.metadata?.function)
+          .filter((value): value is string => !!value)
+      )
+    ).sort();
+  }, [refTable]);
 
-    // Annotation rows already share the canonical column space with the
-    // reference table; project each onto the (filtered) reference column list.
-    const usedNames = new Set(table.rows.map((r) => r.name));
-    const newRows: ReferenceRow[] = [];
-    for (const r of batchResults) {
-      let name = r.name;
-      let counter = 2;
-      while (usedNames.has(name)) name = `${r.name}_${counter++}`;
-      usedNames.add(name);
-      const grnToVal: Record<string, string> = {};
-      r.annotations.forEach((a) => {
-        grnToVal[a.grn] = `${a.residue}${a.position}`;
+  const combinedReferenceRows = useMemo<CombinedReferenceRow[]>(() => {
+    if (!refTable) return [];
+
+    const canonicalRows: CombinedReferenceRow[] = refTable.rows
+      .filter(
+        (row) =>
+          referenceFunction === null || row.metadata?.function === referenceFunction
+      )
+      .slice()
+      .sort((a, b) => {
+        const byFunction = (a.metadata?.function || "").localeCompare(
+          b.metadata?.function || ""
+        );
+        return byFunction || refRowDisplayName(a).localeCompare(refRowDisplayName(b));
+      })
+      .map((row) => ({
+        ...row,
+        name: refRowDisplayName(row),
+        key: `canonical:${row.name}`,
+        sourceName: row.name,
+        kind: "canonical",
+      }));
+    const rowByName = new Map(
+      refTable.rows.map((row) => [row.name.toLowerCase(), row])
+    );
+    const resultRows: CombinedReferenceRow[] = [];
+
+    batchResults.forEach((result, index) => {
+      const reference = rowByName.get(result.alignment_reference.toLowerCase());
+      const grnToValue = new Map(
+        result.annotations.map((annotation) => [
+          annotation.grn,
+          `${annotation.residue}${annotation.position}`,
+        ])
+      );
+      resultRows.push({
+        key: `query:${index}:${result.name}`,
+        sourceName: result.name,
+        name: `Annotated · ${result.name}`,
+        values: refTable.columns.map((column) => grnToValue.get(column) || "-"),
+        metadata: reference?.metadata || null,
+        kind: "query",
       });
-      const values = table.columns.map((c) => grnToVal[c] ?? "-");
-      newRows.push({ name, values, metadata: null });
-    }
 
-    setRefTable({ ...table, rows: [...table.rows, ...newRows] });
-    setRefAddCount(batchResults.length);
-    setTab("reference");
-  }, [refTable, batchResults, fetchReference]);
+      resultRows.push({
+        key: `alignment-reference:${index}:${result.alignment_reference}`,
+        sourceName: reference?.name || result.alignment_reference,
+        name: `↳ Aligned reference · ${
+          reference ? refRowDisplayName(reference) : result.alignment_reference
+        }`,
+        values: reference?.values || refTable.columns.map(() => "-"),
+        metadata: reference?.metadata || null,
+        kind: "alignment-reference",
+      });
+    });
+
+    return [...resultRows, ...canonicalRows];
+  }, [refTable, batchResults, referenceFunction]);
 
   const handleExportReference = useCallback(() => {
     if (!refTable) return;
@@ -680,7 +718,7 @@ function App() {
       /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     const lines: string[] = [];
     lines.push(["", ...sortedCols].map(escape).join(","));
-    for (const row of refTable.rows) {
+    for (const row of combinedReferenceRows) {
       const reordered = new Array(sortedCols.length).fill("-");
       row.values.forEach((v, i) => {
         const target = colIdx[i];
@@ -695,7 +733,7 @@ function App() {
     a.download = "reference_table.csv";
     a.click();
     URL.revokeObjectURL(url);
-  }, [refTable]);
+  }, [refTable, combinedReferenceRows]);
 
   useEffect(() => {
     if (tab === "reference") loadReference();
@@ -930,21 +968,7 @@ function App() {
     return Array.from(fns).sort();
   }, [catalog]);
 
-  // ---------------------------------------------------------------------------
-  //  Collect sorted GRN columns for batch table
-  // ---------------------------------------------------------------------------
-  const batchColumns = useMemo(() => {
-    if (batchResults.length <= 1) return [];
-    const allGrns = new Set<string>();
-    batchResults.forEach((r) => r.annotations.forEach((a) => allGrns.add(a.grn)));
-    return Array.from(allGrns).sort((a, b) => grn2float(a) - grn2float(b));
-  }, [batchResults]);
-
   // Filtered columns for tables
-  const filteredBatchCols = useMemo(
-    () => batchColumns.filter(isVisible),
-    [batchColumns, isVisible]
-  );
   const filteredRefCols = useMemo(
     () =>
       refTable
@@ -985,21 +1009,94 @@ function App() {
             >
               Structure
             </button>
-            <button
-              className={`tab ${tab === "annotate" ? "active" : ""}`}
-              onClick={() => setTab("annotate")}
-            >
-              Annotate
-            </button>
           </nav>
         </div>
       </header>
 
       <main className="main">
-        {/* ── ANNOTATE TAB ── */}
-        {tab === "annotate" && (
+        {/* ── REFERENCE + ANNOTATE TAB ── */}
+        {tab === "reference" && (
           <>
-            <section className="input-section">
+            <section className="result-section">
+              {refLoading && <p className="loading-text">Loading reference table...</p>}
+              {refTable && (
+                <>
+                  <div className="reference-function-controls">
+                    <div className="catalog-fn-filter" aria-label="Filter references by function">
+                      <button
+                        className={`catalog-fn-chip ${referenceFunction === null ? "active" : ""}`}
+                        onClick={() => setReferenceFunction(null)}
+                      >
+                        All
+                      </button>
+                      {referenceFunctions.map((family) => {
+                        const color = FUNCTION_TONES[family] || "#8a8780";
+                        const active = referenceFunction === family;
+                        return (
+                          <button
+                            key={family}
+                            className={`catalog-fn-chip ${active ? "active" : ""}`}
+                            style={{
+                              borderColor: color,
+                              background: active ? color : "transparent",
+                              color: active ? "#fff" : color,
+                            }}
+                            onClick={() => setReferenceFunction(active ? null : family)}
+                          >
+                            {family}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <SectionLegend
+                    hidden={hiddenSections}
+                    onToggle={toggleSection}
+                    columns={refTable.columns}
+                  />
+                  <GRNTable
+                    columns={filteredRefCols}
+                    rows={combinedReferenceRows.map((r) => {
+                      const hasStructure =
+                        r.kind !== "query" && resolveStructureIdByRaw(r.sourceName) !== null;
+                      return {
+                        key: r.key,
+                        name: r.name,
+                        grn_map: Object.fromEntries(
+                          r.values.map((v, i) => [refTable.columns[i], v])
+                        ),
+                        nameTitle:
+                          r.kind === "query"
+                            ? `New annotation: ${r.sourceName}`
+                            : rowTooltip({ ...r, name: r.sourceName }),
+                        rowClassName: `grn-table-row-${r.kind}`,
+                        nameColor: r.metadata?.function
+                          ? FUNCTION_TONES[r.metadata.function] || "#8a8780"
+                          : undefined,
+                        onNameClick: hasStructure
+                          ? () => openStructureFromRefRow(r.sourceName)
+                          : undefined,
+                      };
+                    })}
+                  />
+                  <div className="reference-download-row">
+                    <button className="btn-secondary" onClick={handleExportReference}>
+                      Download CSV
+                    </button>
+                  </div>
+                </>
+              )}
+            </section>
+
+            <section className="input-section annotation-section">
+              <div className="annotation-heading">
+                <span className="annotation-kicker">Apply the GRN system</span>
+                <h2>Annotate sequences</h2>
+                <p>
+                  Each result is placed above the canonical reference table with its
+                  selected alignment reference immediately below it.
+                </p>
+              </div>
               <div className="input-actions">
                 <label className="link-btn" htmlFor="fasta-upload">
                   Upload FASTA
@@ -1076,103 +1173,21 @@ MSRRPWLLALALAVALAAGSAGASTGSDATVPVATQDGPDYVFHRAHERMLFQT...`}
                     Download CSV
                   </button>
                 )}
-                {batchResults.length > 0 && (
-                  <button className="btn-secondary" onClick={addToReference}>
-                    Add to reference
-                  </button>
-                )}
-                {refAddCount > 0 && (
-                  <span className="muted">
-                    +{refAddCount}
-                    <button className="link-btn" onClick={() => setTab("reference")}>
-                      View
-                    </button>
-                  </span>
-                )}
               </div>
               {error && <div className="error">{error}</div>}
+              {batchResults.length > 0 && (
+                <div className="annotation-summary" role="status">
+                  <strong>{batchResults.length} sequence{batchResults.length === 1 ? "" : "s"} annotated.</strong>
+                  <span>Results are shown at the top of the reference table.</span>
+                  {batchResults.map((result, index) => (
+                    <span key={`${result.name}-${index}`}>
+                      {result.name} aligned to <code>{result.alignment_reference}</code>
+                    </span>
+                  ))}
+                </div>
+              )}
             </section>
-
-            {/* Single-sequence horizontal result */}
-            {singleResult && batchResults.length === 1 && (
-              <SingleResult
-                result={singleResult}
-                hidden={hiddenSections}
-                onToggle={toggleSection}
-                isVisible={isVisible}
-              />
-            )}
-
-            {/* Multi-sequence table result */}
-            {batchResults.length > 1 && (
-              <section className="result-section">
-                <div className="result-meta">
-                  <span>{batchResults.length} sequences annotated</span>
-                  <button className="btn-secondary" onClick={handleDownloadCSV}>
-                    Download CSV
-                  </button>
-                  <button className="btn-secondary" onClick={addToReference}>
-                    Add to reference
-                  </button>
-                </div>
-                <SectionLegend
-                  hidden={hiddenSections}
-                  onToggle={toggleSection}
-                  columns={batchColumns}
-                />
-                <GRNTable
-                  columns={filteredBatchCols}
-                  rows={batchResults.map((r) => ({
-                    name: r.name,
-                    grn_map: Object.fromEntries(
-                      r.annotations.map((a) => [a.grn, `${a.residue}${a.position}`])
-                    ),
-                  }))}
-                />
-              </section>
-            )}
           </>
-        )}
-
-        {/* ── REFERENCE TAB ── */}
-        {tab === "reference" && (
-          <section className="result-section">
-            {refLoading && <p className="loading-text">Loading reference table...</p>}
-            {refTable && (
-              <>
-                <div className="result-meta">
-                  <span>
-                    {refTable.rows.length} sequences &times;{" "}
-                    {filteredRefCols.length} / {refTable.columns.length} GRN positions
-                  </span>
-                  <button className="btn-secondary" onClick={handleExportReference}>
-                    Download CSV
-                  </button>
-                </div>
-                <SectionLegend
-                  hidden={hiddenSections}
-                  onToggle={toggleSection}
-                  columns={refTable.columns}
-                />
-                <GRNTable
-                  columns={filteredRefCols}
-                  rows={refTable.rows.map((r) => {
-                    const hasStructure = resolveStructureIdByRaw(r.name) !== null;
-                    return {
-                      name: refRowDisplayName(r),
-                      grn_map: Object.fromEntries(
-                        r.values.map((v, i) => [refTable.columns[i], v])
-                      ),
-                      nameTitle: rowTooltip(r),
-                      onNameClick: hasStructure
-                        ? () => openStructureFromRefRow(r.name)
-                        : undefined,
-                    };
-                  })}
-                />
-              </>
-            )}
-          </section>
         )}
 
         {/* ── CATALOG TAB ── */}
@@ -1277,81 +1292,6 @@ MSRRPWLLALALAVALAAGSAGASTGSDATVPVATQDGPDYVFHRAHERMLFQT...`}
 }
 
 // ---------------------------------------------------------------------------
-//  Single-sequence horizontal row
-// ---------------------------------------------------------------------------
-function SingleResult({
-  result,
-  hidden,
-  onToggle,
-  isVisible,
-}: {
-  result: AnnotateResponse;
-  hidden: Set<string>;
-  onToggle: (key: string) => void;
-  isVisible: (grn: string) => boolean;
-}) {
-  const filtered = useMemo(
-    () => result.annotations.filter((a) => isVisible(a.grn)),
-    [result.annotations, isVisible]
-  );
-
-  return (
-    <section className="result-section">
-      <div className="result-meta">
-        <span>
-          {filtered.length} / {result.sequence_length} shown
-        </span>
-        {hidden.size > 0 && (
-          <span className="muted">
-            ({result.annotations.length - filtered.length} hidden)
-          </span>
-        )}
-        {result.missing_count > 0 && (
-          <span className="warn">{result.missing_count} missing</span>
-        )}
-      </div>
-
-      <SectionLegend
-        hidden={hidden}
-        onToggle={onToggle}
-        columns={result.annotations.map((a) => a.grn)}
-      />
-
-      <div className="grn-scroll-container">
-        <div className="grn-row">
-          {filtered.map((a, i) => {
-            const color = regionColor(a.grn);
-            const showLabel =
-              i === 0 ||
-              regionLabel(a.grn) !== regionLabel(filtered[i - 1].grn);
-            return (
-              <div
-                key={`${a.position}-${a.grn}`}
-                className="grn-cell"
-                style={{ borderBottomColor: color }}
-                title={`${a.residue}${a.position} = ${a.grn} (${regionLabel(a.grn)})`}
-              >
-                {showLabel ? (
-                  <div className="grn-region" style={{ color }}>
-                    {regionLabel(a.grn)}
-                  </div>
-                ) : (
-                  <div className="grn-region">&nbsp;</div>
-                )}
-                <div className="grn-number">{a.grn}</div>
-                <div className="grn-residue" style={{ color }}>
-                  {a.residue}{a.position}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-    </section>
-  );
-}
-
-// ---------------------------------------------------------------------------
 //  Shared scrollable GRN table (for reference + batch results)
 // ---------------------------------------------------------------------------
 function GRNTable({
@@ -1360,9 +1300,12 @@ function GRNTable({
 }: {
   columns: string[];
   rows: {
+    key?: string;
     name: string;
     grn_map: Record<string, string>;
     nameTitle?: string;
+    rowClassName?: string;
+    nameColor?: string;
     onNameClick?: () => void;
   }[];
 }) {
@@ -1391,8 +1334,16 @@ function GRNTable({
         </thead>
         <tbody>
           {rows.map((row) => (
-            <tr key={row.name}>
-              <td className="grn-table-name-col sticky-col" title={row.nameTitle || row.name}>
+            <tr key={row.key || row.name} className={row.rowClassName}>
+              <td
+                className="grn-table-name-col sticky-col"
+                title={row.nameTitle || row.name}
+                style={
+                  row.nameColor
+                    ? { color: row.nameColor, borderLeft: `4px solid ${row.nameColor}` }
+                    : undefined
+                }
+              >
                 {row.onNameClick ? (
                   <button
                     type="button"
@@ -1454,6 +1405,17 @@ function GRNTable({
 // ---------------------------------------------------------------------------
 //  Catalog view
 // ---------------------------------------------------------------------------
+type CatalogSortKey =
+  | "name"
+  | "species"
+  | "function"
+  | "length"
+  | "pdb_id"
+  | "method"
+  | "resolution"
+  | "uniprot_id"
+  | "reference";
+
 function CatalogView({
   entries,
   total,
@@ -1475,6 +1437,78 @@ function CatalogView({
   onOpenStructure: (entry: CatalogEntry) => void;
   resolveStructureId: (entry: CatalogEntry) => string | null;
 }) {
+  const [sort, setSort] = useState<{
+    key: CatalogSortKey;
+    direction: "asc" | "desc";
+  }>({ key: "name", direction: "asc" });
+
+  const sortedEntries = useMemo(() => {
+    const valueFor = (entry: CatalogEntry): string | number | null => {
+      if (sort.key === "name") return entry.display_name || entry.name;
+      return entry[sort.key];
+    };
+    return entries
+      .map((entry, index) => ({ entry, index }))
+      .sort((a, b) => {
+        const av = valueFor(a.entry);
+        const bv = valueFor(b.entry);
+        const aMissing = av === null || av === "";
+        const bMissing = bv === null || bv === "";
+        if (aMissing !== bMissing) return aMissing ? 1 : -1;
+        if (aMissing && bMissing) return a.index - b.index;
+        const comparison =
+          typeof av === "number" && typeof bv === "number"
+            ? av - bv
+            : String(av).localeCompare(String(bv), undefined, {
+                numeric: true,
+                sensitivity: "base",
+              });
+        return comparison === 0
+          ? a.index - b.index
+          : sort.direction === "asc"
+          ? comparison
+          : -comparison;
+      })
+      .map(({ entry }) => entry);
+  }, [entries, sort]);
+
+  const toggleSort = (key: CatalogSortKey) => {
+    setSort((current) => ({
+      key,
+      direction:
+        current.key === key && current.direction === "asc" ? "desc" : "asc",
+    }));
+  };
+
+  const sortableHeader = (
+    label: string,
+    key: CatalogSortKey,
+    numeric = false
+  ) => (
+    <th
+      className={numeric ? "num" : undefined}
+      aria-sort={
+        sort.key === key
+          ? sort.direction === "asc"
+            ? "ascending"
+            : "descending"
+          : "none"
+      }
+    >
+      <button
+        type="button"
+        className="catalog-sort-button"
+        onClick={() => toggleSort(key)}
+        aria-label={`Sort by ${label}`}
+      >
+        <span>{label}</span>
+        <span className="catalog-sort-indicator" aria-hidden="true">
+          {sort.key === key ? (sort.direction === "asc" ? "↑" : "↓") : "↕"}
+        </span>
+      </button>
+    </th>
+  );
+
   return (
     <>
       <div className="catalog-controls">
@@ -1520,19 +1554,19 @@ function CatalogView({
         <table className="catalog-table">
           <thead>
             <tr>
-              <th>Name</th>
-              <th>Species</th>
-              <th>Function</th>
-              <th className="num">Len</th>
-              <th>PDB</th>
-              <th>Method</th>
-              <th className="num">Res (Å)</th>
-              <th>UniProt</th>
-              <th>Reference</th>
+              {sortableHeader("Name", "name")}
+              {sortableHeader("Species", "species")}
+              {sortableHeader("Function", "function")}
+              {sortableHeader("Len", "length", true)}
+              {sortableHeader("PDB", "pdb_id")}
+              {sortableHeader("Method", "method")}
+              {sortableHeader("Res (Å)", "resolution", true)}
+              {sortableHeader("UniProt", "uniprot_id")}
+              {sortableHeader("Reference", "reference")}
             </tr>
           </thead>
           <tbody>
-            {entries.map((e) => {
+            {sortedEntries.map((e) => {
               const c = e.function ? FUNCTION_TONES[e.function] || "#8a8780" : "#8a8780";
               const hasStructure = resolveStructureId(e) !== null;
               return (
@@ -1893,8 +1927,12 @@ function StructureView({
           });
       }
 
-      // Hide retinal HETATMs for now (keeps the viewer focused on the cartoon).
-      v.setStyle({ model: idx, hetflag: true }, { stick: { color: "#a16207", radius: 0.12 } });
+      // The backend omits every non-protein ligand except retinal. Restrict the
+      // hetero-atom style as well so only RET can appear in the browser scene.
+      v.setStyle(
+        { model: idx, resn: "RET" },
+        { stick: { color: "#a16207", radius: 0.12 } }
+      );
     });
 
     // Hover labels using residue → GRN lookup, indexed by model.

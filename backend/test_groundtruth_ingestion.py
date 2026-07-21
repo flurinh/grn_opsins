@@ -1,5 +1,7 @@
 import unittest
 
+import numpy as np
+
 import main
 
 
@@ -14,6 +16,8 @@ class GroundtruthIngestionTest(unittest.TestCase):
         pdb_ids = {(entry.pdb_id or "").casefold() for entry in self.catalog}
         self.assertIn("9jws", pdb_ids)
         self.assertNotIn("8wew", pdb_ids)
+        self.assertTrue(all(entry.method for entry in self.catalog))
+        self.assertEqual(sum(entry.method == "Modelled" for entry in self.catalog), 58)
 
     def test_manifest_has_129_primary_entries_plus_tara_b(self):
         structure_ids = {entry.structure_id for entry in self.manifest}
@@ -52,6 +56,50 @@ class GroundtruthIngestionTest(unittest.TestCase):
                 )
         self.assertEqual(failures, [])
 
+    def test_structure_view_payload_contains_only_protein_and_retinal(self):
+        structure = main.get_structure("1c3w")
+        unexpected_hetero = [
+            line
+            for line in structure.pdb.splitlines()
+            if line.startswith("HETATM")
+            and line[17:20].strip() != "RET"
+            and int(line[22:26]) not in structure.residue_grn
+        ]
+        self.assertEqual(unexpected_hetero, [])
+        self.assertNotIn("HOH", structure.pdb)
+
+    def test_structure_payloads_share_the_cached_canonical_coordinate_frame(self):
+        self.assertEqual(
+            main.ALIGNED_STRUCTURES,
+            main.GROUNDTRUTH_DIR / "structures",
+        )
+
+        def ca_by_grn(structure):
+            result = {}
+            for line in structure.pdb.splitlines():
+                if not line.startswith(("ATOM", "HETATM")):
+                    continue
+                if line[12:16].strip() != "CA":
+                    continue
+                residue_number = int(line[22:26])
+                grn = structure.residue_grn.get(residue_number)
+                if grn and grn[0] in "1234567" and grn[1:2] == ".":
+                    result.setdefault(
+                        grn,
+                        np.array(
+                            [float(line[30:38]), float(line[38:46]), float(line[46:54])]
+                        ),
+                    )
+            return result
+
+        reference = ca_by_grn(main.get_structure("7bmh"))
+        for structure_id in ("1c3w", "TARA_A", "zipacr_model_0"):
+            observed = ca_by_grn(main.get_structure(structure_id))
+            common = sorted(set(reference).intersection(observed))
+            delta = np.stack([reference[grn] - observed[grn] for grn in common])
+            direct_rmsd = float(np.sqrt(np.mean(np.sum(delta * delta, axis=1))))
+            self.assertLess(direct_rmsd, 4.0, (structure_id, direct_rmsd))
+
     def test_reference_and_function_cards_use_the_same_bundle(self):
         reference = main.get_reference(min_occupancy=0)
         cards = main.get_grn_functions()
@@ -60,6 +108,12 @@ class GroundtruthIngestionTest(unittest.TestCase):
         self.assertEqual(len(cards["cards"]), 84)
         self.assertEqual(len({card["family"] for card in cards["cards"]}), 13)
         self.assertIn(main.GROUNDTRUTH_DOI, cards["source"])
+
+    def test_sparse_5451_insertion_is_visible_and_numerically_ordered(self):
+        reference = main.get_reference()
+        insertion_index = reference.columns.index("5.451")
+        self.assertEqual(reference.columns[insertion_index - 1], "5.45")
+        self.assertEqual(reference.columns[insertion_index + 1], "5.46")
 
     def test_health_reports_the_validated_artifact(self):
         health = main.health()
