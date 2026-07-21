@@ -29,14 +29,14 @@ test('renders the website navigation and canonical Zenodo citation', async () =>
 });
 
 test('sorts the catalog in both directions from column headers', async () => {
-  (global.fetch as jest.Mock).mockResolvedValue({
-    ok: true,
-    json: async () => ({
-      entries: [
-        { name: 'beta', display_name: 'Beta', length: 100 },
-        { name: 'alpha', display_name: 'Alpha', length: 200 },
-      ],
-    }),
+  (global.fetch as jest.Mock).mockImplementation(async (input: RequestInfo) => {
+    const entries = String(input).endsWith('/catalog')
+      ? [
+          { name: 'beta', display_name: 'Beta', length: 100 },
+          { name: 'alpha', display_name: 'Alpha', length: 200 },
+        ]
+      : [];
+    return { ok: true, json: async () => ({ entries }) };
   });
 
   render(<App />);
@@ -111,6 +111,9 @@ test('shows a batch as query/reference pairs above the canonical table', async (
   fireEvent.click(screen.getByRole('button', { name: 'Reference GRNs' }));
   await screen.findByText('Annotate sequences');
   const upload = document.querySelector('#fasta-upload') as HTMLInputElement;
+  const inputClick = jest.spyOn(upload, 'click');
+  fireEvent.click(screen.getByRole('button', { name: 'Upload FASTA' }));
+  expect(inputClick).toHaveBeenCalledTimes(1);
   fireEvent.change(upload, {
     target: { files: [new File(['>q\nAAAAAAAAAAAAAAAAAAAA'], 'queries.fasta')] },
   });
@@ -128,4 +131,143 @@ test('shows a batch as query/reference pairs above the canonical table', async (
   rows = screen.getAllByRole('row');
   expect(rows).toHaveLength(6);
   expect(within(rows[5]).getByText('ref1')).toBeInTheDocument();
+});
+
+test('opens catalog names in the structure viewer and keeps references as plain text', async () => {
+  (global.fetch as jest.Mock).mockImplementation(async (input: RequestInfo) => {
+    const url = String(input);
+    if (url.endsWith('/catalog')) {
+      return {
+        ok: true,
+        json: async () => ({
+          entries: [
+            {
+              name: 'GtACR2',
+              display_name: 'GtACR2',
+              function: 'Anion Channel',
+              reference: 'A reference paper',
+            },
+          ],
+        }),
+      };
+    }
+    if (url.endsWith('/structures')) {
+      return {
+        ok: true,
+        json: async () => ({
+          entries: [
+            {
+              structure_id: 'gtacr2_model_0',
+              structure_type: 'predicted',
+              n_atoms: 1,
+              n_grn_residues: 1,
+              name: 'GtACR2',
+              display_name: 'GtACR2',
+              species: null,
+              function: 'Anion Channel',
+              function_detail: null,
+              pdb_id: null,
+            },
+          ],
+        }),
+      };
+    }
+    if (url.includes('/structures/gtacr2_model_0')) {
+      return {
+        ok: true,
+        json: async () => ({
+          structure_id: 'gtacr2_model_0',
+          structure_type: 'predicted',
+          pdb: '',
+          residue_grn: {},
+          grn_residue: {},
+          metadata: null,
+        }),
+      };
+    }
+    if (url.endsWith('/grn-functions')) {
+      return { ok: true, json: async () => ({ cards: [] }) };
+    }
+    return { ok: true, json: async () => ({ entries: [] }) };
+  });
+
+  render(<App />);
+  const name = await screen.findByRole('button', { name: 'GtACR2' });
+  expect(screen.getByText('A reference paper').closest('a')).toBeNull();
+  fireEvent.click(name);
+
+  await waitFor(() => {
+    expect(global.fetch).toHaveBeenCalledWith(
+      expect.stringContaining('/structures/gtacr2_model_0')
+    );
+  });
+  expect(screen.getByRole('button', { name: 'Structure' })).toHaveClass('active');
+});
+
+test('opens GRN examples in the structure viewer with that GRN selected', async () => {
+  (global.fetch as jest.Mock).mockImplementation(async (input: RequestInfo) => {
+    const url = String(input);
+    if (url.endsWith('/catalog')) {
+      return { ok: true, json: async () => ({ entries: [] }) };
+    }
+    if (url.endsWith('/structures')) {
+      return {
+        ok: true,
+        json: async () => ({
+          entries: [
+            {
+              structure_id: 'gtacr2_model_0',
+              structure_type: 'predicted',
+              n_atoms: 1,
+              n_grn_residues: 1,
+              name: 'GtACR2',
+              display_name: 'GtACR2',
+              species: null,
+              function: 'Anion Channel',
+              function_detail: null,
+              pdb_id: null,
+            },
+          ],
+        }),
+      };
+    }
+    if (url.endsWith('/grn-functions')) {
+      return {
+        ok: true,
+        json: async () => ({
+          cards: [
+            {
+              family: 'Anion Channel',
+              protein_function: 'Light-gated anion channel',
+              protein_example: 'GtACR2',
+              grn: '1.50',
+              function: 'Residue G anchors the helix.',
+            },
+          ],
+        }),
+      };
+    }
+    if (url.includes('/structures/gtacr2_model_0')) {
+      return {
+        ok: true,
+        json: async () => ({
+          structure_id: 'gtacr2_model_0',
+          structure_type: 'predicted',
+          pdb: '',
+          residue_grn: { '10': '1.50' },
+          grn_residue: { '1.50': { resi: 10, res1: 'G' } },
+          metadata: null,
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ entries: [] }) };
+  });
+
+  render(<App />);
+  fireEvent.click(screen.getByRole('button', { name: 'GRN Overview' }));
+  const example = await screen.findByRole('button', { name: 'GtACR2' });
+  fireEvent.click(example);
+
+  expect(await screen.findByText(/1 selected/)).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Structure' })).toHaveClass('active');
 });

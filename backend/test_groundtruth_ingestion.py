@@ -30,8 +30,8 @@ class GroundtruthIngestionTest(unittest.TestCase):
     def test_both_tara_domains_are_independently_annotated(self):
         tara_a = main.get_structure("TARA_A")
         tara_b = main.get_structure("TARA_B")
-        self.assertEqual(len(tara_a.residue_grn), 301)
-        self.assertEqual(len(tara_b.residue_grn), 329)
+        self.assertEqual(len(tara_a.residue_grn), 233)
+        self.assertEqual(len(tara_b.residue_grn), 242)
         self.assertEqual(tara_a.grn_residue["5.451"].res1, "I")
         self.assertNotIn("5.451", tara_b.grn_residue)
         self.assertNotEqual(tara_a.residue_grn, tara_b.residue_grn)
@@ -46,7 +46,15 @@ class GroundtruthIngestionTest(unittest.TestCase):
             except Exception as exc:  # pragma: no cover - diagnostic payload
                 failures.append((entry.structure_id, repr(exc)))
                 continue
-            if len(structure.residue_grn) != entry.n_grn_residues:
+            if entry.structure_id.casefold() in main.TANDEM_DOMAIN_STRUCTURES:
+                count_matches_display_policy = (
+                    len(structure.residue_grn) < entry.n_grn_residues
+                )
+            else:
+                count_matches_display_policy = (
+                    len(structure.residue_grn) == entry.n_grn_residues
+                )
+            if not count_matches_display_policy:
                 failures.append(
                     (
                         entry.structure_id,
@@ -58,6 +66,12 @@ class GroundtruthIngestionTest(unittest.TestCase):
 
     def test_structure_view_payload_contains_only_protein_and_retinal(self):
         structure = main.get_structure("1c3w")
+        displayed_chains = {
+            line[21]
+            for line in structure.pdb.splitlines()
+            if line.startswith(("ATOM", "HETATM"))
+        }
+        self.assertEqual(displayed_chains, {main.STRUCTURE_DISPLAY_CHAIN})
         unexpected_hetero = [
             line
             for line in structure.pdb.splitlines()
@@ -67,6 +81,29 @@ class GroundtruthIngestionTest(unittest.TestCase):
         ]
         self.assertEqual(unexpected_hetero, [])
         self.assertNotIn("HOH", structure.pdb)
+
+    def test_every_structure_payload_contains_only_display_chain_a(self):
+        failures = []
+        for entry in self.manifest:
+            structure = main.get_structure(entry.structure_id)
+            displayed_chains = {
+                line[21]
+                for line in structure.pdb.splitlines()
+                if line.startswith(("ATOM", "HETATM"))
+            }
+            if displayed_chains != {main.STRUCTURE_DISPLAY_CHAIN}:
+                failures.append((entry.structure_id, displayed_chains))
+        self.assertEqual(failures, [])
+
+    def test_tara_domains_omit_annotated_terminal_tails(self):
+        for structure_id in ("TARA_A", "TARA_B"):
+            structure = main.get_structure(structure_id)
+            terminal = [
+                grn
+                for grn in structure.residue_grn.values()
+                if grn.lower().startswith(("n.", "c."))
+            ]
+            self.assertEqual(terminal, [], structure_id)
 
     def test_structure_payloads_share_the_cached_canonical_coordinate_frame(self):
         self.assertEqual(

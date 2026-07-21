@@ -66,6 +66,8 @@ REFERENCE_CSV = GROUNDTRUTH_DIR / "grn_reference.csv"
 GRN_CONFIG_JSON = GROUNDTRUTH_DIR / "grn_config.json"
 PROTEIN_FAMILY = "mo"
 STRUCTURE_ALIGNMENT_REFERENCE = "7bmh"
+STRUCTURE_DISPLAY_CHAIN = "A"
+TANDEM_DOMAIN_STRUCTURES = frozenset({"tara_a", "tara_b"})
 
 
 class _BundledGRNConfigManager(GRNConfigManager):
@@ -709,6 +711,9 @@ def _alignment_reference_anchors() -> pd.DataFrame:
     path = ALIGNED_STRUCTURES / f"{STRUCTURE_ALIGNMENT_REFERENCE}.csv.gz"
     with gzip.open(path, "rt") as handle:
         frame = pd.read_csv(handle, dtype=str, keep_default_na=False)
+    frame = frame.loc[
+        frame["auth_chain_id"].astype(str).eq(STRUCTURE_DISPLAY_CHAIN)
+    ].copy()
     return _helix_ca_by_grn(frame)
 
 
@@ -779,6 +784,19 @@ def _load_structure(structure_id: str) -> Tuple[str, Dict[int, str], Dict[str, S
         # all-numeric structure such as 9JWS as floats and silently loses the
         # labels (1.50 -> 1.5).
         df = pd.read_csv(fh, dtype=str, keep_default_na=False)
+    df = df.loc[
+        df["auth_chain_id"].astype(str).eq(STRUCTURE_DISPLAY_CHAIN)
+    ].copy()
+    if df.empty:
+        raise ValueError(
+            f"Structure {structure_id} has no display chain {STRUCTURE_DISPLAY_CHAIN}"
+        )
+    if structure_id.casefold() in TANDEM_DOMAIN_STRUCTURES:
+        terminal_annotation = (
+            df["group"].astype(str).str.upper().eq("ATOM")
+            & df["grn"].astype(str).str.lower().str.startswith(("n.", "c."))
+        )
+        df = df.loc[~terminal_annotation].copy()
     df = _align_cached_structure(df, structure_id)
     reference_residues = _reference_residue_lookup()
     if structure_id not in reference_residues:

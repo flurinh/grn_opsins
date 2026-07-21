@@ -1586,6 +1586,32 @@ thead .sticky-col {
   letter-spacing: 0;
 }
 
+.grnfn-structure-link,
+.grnfn-example-link {
+  appearance: none;
+  background: none;
+  border: 0;
+  border-bottom: 1px solid currentColor;
+  border-radius: 0;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  margin: 0;
+  padding: 0;
+  text-align: left;
+}
+
+.grnfn-structure-link:hover,
+.grnfn-example-link:hover {
+  border-bottom-width: 2px;
+}
+
+.grnfn-structure-link:focus-visible,
+.grnfn-example-link:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
 .grnfn-residue {
   font-size: 11px;
   font-weight: 500;

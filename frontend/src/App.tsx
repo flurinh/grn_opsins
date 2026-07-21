@@ -335,6 +335,32 @@ function proteinNameMatches(example: string, candidate: string): boolean {
   return Math.min(a.length, b.length) >= 5 && (a.startsWith(b) || b.startsWith(a));
 }
 
+function findStructureForProteinName(
+  proteinName: string,
+  structures: StructureManifestEntry[]
+): StructureManifestEntry | null {
+  const normalized = normalizeProteinName(proteinName);
+  const ranked = [...structures].sort((a, b) => {
+    const typeOrder = (value: StructureManifestEntry) =>
+      value.structure_type === "experimental" ? 0 : 1;
+    return typeOrder(a) - typeOrder(b) || a.structure_id.localeCompare(b.structure_id);
+  });
+  const candidates = (structure: StructureManifestEntry) =>
+    [structure.structure_id, structure.name, structure.display_name, structure.pdb_id].filter(
+      (value): value is string => !!value
+    );
+
+  return (
+    ranked.find((structure) =>
+      candidates(structure).some((candidate) => normalizeProteinName(candidate) === normalized)
+    ) ||
+    ranked.find((structure) =>
+      candidates(structure).some((candidate) => proteinNameMatches(proteinName, candidate))
+    ) ||
+    null
+  );
+}
+
 function cardMatchesStructures(
   card: GRNFunctionCardEntry,
   structures: StructureManifestEntry[]
@@ -824,7 +850,9 @@ function App() {
   );
 
   useEffect(() => {
-    if (tab === "structure" || tab === "catalog" || tab === "reference") loadStructureManifest();
+    if (tab === "structure" || tab === "catalog" || tab === "reference" || tab === "grn") {
+      loadStructureManifest();
+    }
   }, [tab, loadStructureManifest]);
 
   // Navigate from Catalog → Structure tab. Resolves a catalog entry to the
@@ -833,17 +861,22 @@ function App() {
   const resolveStructureId = useCallback(
     (entry: CatalogEntry): string | null => {
       if (!structureManifest) return null;
-      const ids = new Set(structureManifest.map((m) => m.structure_id));
+      const ids = new Map(
+        structureManifest.map((manifestEntry) => [
+          manifestEntry.structure_id.toLowerCase(),
+          manifestEntry.structure_id,
+        ])
+      );
       if (entry.pdb_id) {
         const sid = entry.pdb_id.toLowerCase();
-        if (ids.has(sid)) return sid;
+        if (ids.has(sid)) return ids.get(sid) || null;
       }
-      const predicted = `${entry.name}_model_0`;
-      if (ids.has(predicted)) return predicted;
+      const predicted = `${entry.name}_model_0`.toLowerCase();
+      if (ids.has(predicted)) return ids.get(predicted) || null;
       // some names carry trailing underscores in the manifest (e.g. ZipACR__model_0)
-      const predicted2 = `${entry.name}__model_0`;
-      if (ids.has(predicted2)) return predicted2;
-      return null;
+      const predicted2 = `${entry.name}__model_0`.toLowerCase();
+      if (ids.has(predicted2)) return ids.get(predicted2) || null;
+      return findStructureForProteinName(entry.name, structureManifest)?.structure_id || null;
     },
     [structureManifest]
   );
@@ -888,6 +921,27 @@ function App() {
       setTab("structure");
     },
     [resolveStructureIdByRaw]
+  );
+
+  const openStructureFromGrnExample = useCallback(
+    (proteinExample: string, grn: string) => {
+      if (!structureManifest) {
+        setError("Structure index is still loading.");
+        return;
+      }
+      const match = proteinExample
+        .split("/")
+        .map((example) => findStructureForProteinName(example.trim(), structureManifest))
+        .find((entry): entry is StructureManifestEntry => entry !== null);
+      if (!match) {
+        setError(`No bundled structure for ${proteinExample}.`);
+        return;
+      }
+      setSelectedStructures([match.structure_id]);
+      setSelectedGrns(new Set([grn]));
+      setTab("structure");
+    },
+    [structureManifest]
   );
 
   useEffect(() => {
@@ -1098,9 +1152,14 @@ function App() {
                 </p>
               </div>
               <div className="input-actions">
-                <label className="link-btn" htmlFor="fasta-upload">
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => fileRef.current?.click()}
+                  disabled={loading}
+                >
                   Upload FASTA
-                </label>
+                </button>
                 <span className="info-wrapper">
                   <span
                     className="info-sup"
@@ -1222,6 +1281,7 @@ MSRRPWLLALALAVALAAGSAGASTGSDATVPVATQDGPDYVFHRAHERMLFQT...`}
                 onActiveKey={setGrnActiveKey}
                 query={grnQuery}
                 onQuery={setGrnQuery}
+                onOpenStructure={openStructureFromGrnExample}
               />
             )}
           </section>
@@ -1623,18 +1683,7 @@ function CatalogView({
                     )}
                   </td>
                   <td className="catalog-ref" title={e.reference || ""}>
-                    {e.reference ? (
-                      <a
-                        href={`https://scholar.google.com/scholar?q=${encodeURIComponent(e.reference)}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="catalog-ref-link"
-                      >
-                        {e.reference}
-                      </a>
-                    ) : (
-                      "—"
-                    )}
+                    {e.reference || "—"}
                   </td>
                 </tr>
               );
@@ -2515,6 +2564,7 @@ function GRNFunctionsView({
   onActiveKey,
   query,
   onQuery,
+  onOpenStructure,
 }: {
   categories: GRNCategoryEntry[];
   visible: GRNCategoryEntry[];
@@ -2522,6 +2572,7 @@ function GRNFunctionsView({
   onActiveKey: (k: string | null) => void;
   query: string;
   onQuery: (q: string) => void;
+  onOpenStructure: (proteinExample: string, grn: string) => void;
 }) {
   return (
     <>
@@ -2578,13 +2629,29 @@ function GRNFunctionsView({
                 return (
                 <li key={`${c.key}-${p.grn}-${index}`} className="grnfn-position">
                   <div className="grnfn-position-key">
-                    <span className="grnfn-grn" style={{ color: c.color }}>
+                    <button
+                      type="button"
+                      className="grnfn-grn grnfn-structure-link"
+                      style={{ color: c.color }}
+                      onClick={() => onOpenStructure(p.protein_example, p.grn)}
+                      title={`Open ${p.protein_example} at GRN ${p.grn}`}
+                    >
                       {p.grn}
-                    </span>
+                    </button>
                     {residue && <span className="grnfn-residue">{residue}</span>}
                   </div>
                   <div className="grnfn-position-body">
-                    <span className="grnfn-example">Example: {p.protein_example}</span>
+                    <span className="grnfn-example">
+                      Example:{" "}
+                      <button
+                        type="button"
+                        className="grnfn-example-link"
+                        onClick={() => onOpenStructure(p.protein_example, p.grn)}
+                        title={`Open ${p.protein_example} at GRN ${p.grn}`}
+                      >
+                        {p.protein_example}
+                      </button>
+                    </span>
                     <span className="grnfn-description">{p.function}</span>
                   </div>
                 </li>
