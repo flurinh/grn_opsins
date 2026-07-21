@@ -1,22 +1,13 @@
 # GRN function cards
 
-`grn_function_cards_v2_ST1_UTF8_HEK2.xlsx` is the authoritative card dataset.
-The application does not contain a second hardcoded copy of its families or
-card text.
+`function_cards.csv` in Zenodo record `10.5281/zenodo.21473640` is the
+authoritative website card dataset. It is generated from
+`grn_function_cards_v2_ST1_UTF8_HEK2.xlsx` by the MOGRN release workflow.
+The application does not contain a second runtime copy of its families or card
+text. The backend reads the deposited CSV for `GET /grn-functions`; the
+frontend groups those returned records by `family`.
 
-Generate the runtime CSV after editing the workbook:
-
-```bash
-python scripts/import_grn_function_cards.py
-```
-
-The command validates the exact five-column schema, ignores fully blank rows,
-rejects partially populated rows or malformed GRNs, and writes
-`backend/data/grn_function_cards_v2.csv`. The backend reads that CSV for
-`GET /grn-functions`; the frontend groups the returned records by `family`.
-
-Check that the generated file is current without changing it:
-
-```bash
-python scripts/import_grn_function_cards.py --check
-```
+Card changes are made in the MOGRN release checkout, where the HEK2 workbook is
+validated against ST5-HEK1 names and converted to the canonical five-column
+CSV. Publish a new Zenodo artifact version, then update the immutable record
+and archive checksum in `backend/fetch_groundtruth_bundle.py`.

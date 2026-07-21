@@ -10,11 +10,10 @@ import os
 import gzip
 import json
 import math
+import re
 import subprocess
 import tempfile
-import zipfile
 import logging
-import urllib.request
 from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -28,6 +27,7 @@ from pydantic import BaseModel, Field
 
 import protos
 from grn_cards import load_grn_function_cards
+from groundtruth_bundle import validate_groundtruth_bundle
 from protos.processing.grn.grn_utils import (
     GRNConfigManager,
     get_seq,
@@ -51,25 +51,28 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-#   Reference data & annotator setup
+#   Canonical Zenodo bundle, reference data & annotator setup
 # ---------------------------------------------------------------------------
-GRN_DATA_DIR = Path(protos.__file__).parent / "reference_data" / "grn"
-REFERENCE_CSV = GRN_DATA_DIR / "reference" / "type_I_opsins.csv"
+GROUNDTRUTH_DIR = Path(
+    os.environ.get(
+        "GRN_GROUNDTRUTH_DIR",
+        Path(__file__).parent / "data" / "grn_opsins_groundtruth",
+    )
+).resolve()
+GROUNDTRUTH = validate_groundtruth_bundle(GROUNDTRUTH_DIR)
+GROUNDTRUTH_DOI = "10.5281/zenodo.21473640"
+REFERENCE_CSV = GROUNDTRUTH_DIR / "grn_reference.csv"
+GRN_CONFIG_JSON = GROUNDTRUTH_DIR / "grn_config.json"
 PROTEIN_FAMILY = "mo"
 
 
-class _BundledGRNPaths:
-    """Point Protos' config loader at the reference data bundled in the image."""
-
-    def get_processor_path(self, processor_type: str) -> str:
-        if processor_type != "grn":
-            raise ValueError(f"Unsupported processor type: {processor_type}")
-        return str(GRN_DATA_DIR)
-
-
 class _BundledGRNConfigManager(GRNConfigManager):
+    """Load the exact GRN intervals deposited beside the reference table."""
+
     def __init__(self):
-        super().__init__(paths=_BundledGRNPaths())
+        self.paths = None
+        self.config_dir = GROUNDTRUTH_DIR
+        self.configs = json.loads(GRN_CONFIG_JSON.read_text(encoding="utf-8"))
 
 
 # expand_annotation() constructs its config manager internally. Keep that call
@@ -77,15 +80,11 @@ class _BundledGRNConfigManager(GRNConfigManager):
 _grn_table_utils.GRNConfigManager = _BundledGRNConfigManager
 
 
-# Aligned-structures bundle (Zenodo 20328414, baked into image at /app/data/mogrn_annotated_aligned/)
-ALIGNED_DIR = Path(__file__).parent / "data" / "mogrn_annotated_aligned"
-ALIGNED_MANIFEST = ALIGNED_DIR / "manifest.csv"
+# All website data comes from the one validated ground-truth bundle.
+ALIGNED_DIR = GROUNDTRUTH_DIR
+ALIGNED_MANIFEST = ALIGNED_DIR / "structures" / "manifest.csv"
 ALIGNED_STRUCTURES = ALIGNED_DIR / "structures"
-
-# Zenodo opsin catalog (Hidber & Deupi, DOI 10.5281/zenodo.18147121)
-# Baked into the image at build time at /app/data/property/. URL kept as a runtime fallback.
-PROPERTY_LOCAL_CSV = Path(__file__).parent / "data" / "property" / "mo_exp.csv"
-ZENODO_PROPERTY_URL = "https://zenodo.org/api/records/18147121/files/property.zip/content"
+PROPERTY_LOCAL_CSV = GROUNDTRUTH_DIR / "property.csv"
 
 _catalog_records: Optional[List["CatalogEntry"]] = None
 _catalog_by_pdb: Dict[str, "CatalogEntry"] = {}
@@ -112,56 +111,48 @@ def _coerce(val, kind):
 
 
 def _load_catalog() -> List["CatalogEntry"]:
-    """Parse mo_exp.csv from the baked-in property/ bundle (Zenodo 18147121).
-
-    Falls back to a live Zenodo download if the local file is unavailable (dev only).
-    """
+    """Load the normalized ST5-HEK1 property table from the canonical bundle."""
     global _catalog_records, _catalog_by_pdb
     if _catalog_records is not None:
         return _catalog_records
 
-    if PROPERTY_LOCAL_CSV.exists():
-        logger.info("Loading catalog from local file: %s", PROPERTY_LOCAL_CSV)
-        df = pd.read_csv(PROPERTY_LOCAL_CSV)
-    else:
-        logger.warning("Local catalog missing — fetching from Zenodo: %s", ZENODO_PROPERTY_URL)
-        with urllib.request.urlopen(ZENODO_PROPERTY_URL, timeout=60) as resp:
-            blob = resp.read()
-        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
-            with zf.open("property/mo_exp.csv") as fh:
-                df = pd.read_csv(fh)
+    logger.info("Loading ST5-HEK1 catalog from %s", PROPERTY_LOCAL_CSV)
+    df = pd.read_csv(PROPERTY_LOCAL_CSV)
 
     pdb_lookup: Dict[str, CatalogEntry] = {}
     by_name: Dict[str, CatalogEntry] = {}
     for _, row in df.iterrows():
-        short = _coerce(row.get("display_name") or row.get("short_name"), str)
+        short = _coerce(row.get("short_name"), str)
         long_name = _coerce(row.get("name"), str)
-        primary = short or long_name
-        if not primary:
-            continue
+        if not short:
+            raise ValueError("Canonical property row has no short_name")
         entry = CatalogEntry(
-            name=primary,
-            display_name=long_name if short else None,
-            species=_coerce(row.get("source (species)"), str),
-            domain=_coerce(row.get("Rhodopsin Type (Microbial)"), str),
-            function=_coerce(row.get("molecular_function"), str),
-            function_detail=_coerce(row.get("molecular_function_advanced"), str),
-            pdb_id=_coerce(row.get("pdb_id") or row.get("PDB ID"), str),
+            name=short,
+            display_name=long_name,
+            species=_coerce(row.get("species"), str),
+            domain=_coerce(row.get("domain"), str),
+            function=_coerce(row.get("function"), str),
+            function_detail=_coerce(row.get("function_detail"), str),
+            pdb_id=_coerce(row.get("pdb_id"), str),
             method=_coerce(row.get("method"), str),
             resolution=_coerce(row.get("resolution"), float),
             reference=_coerce(row.get("reference"), str),
             reference_year=_coerce(row.get("reference_year"), int),
             length=_coerce(row.get("length"), int),
             uniprot_id=_coerce(row.get("uniprot_id"), str),
-            sequence=_coerce(row.get("sequence") or row.get("seq"), str),
+            sequence=_coerce(row.get("sequence"), str),
         )
         if entry.pdb_id:
+            if entry.pdb_id.lower() in pdb_lookup:
+                raise ValueError(f"Duplicate canonical PDB identifier: {entry.pdb_id}")
             pdb_lookup[entry.pdb_id.lower()] = entry
-        existing = by_name.get(entry.name)
-        if existing is None or (not existing.pdb_id and entry.pdb_id):
-            by_name[entry.name] = entry
+        if entry.name.casefold() in by_name:
+            raise ValueError(f"Duplicate canonical short_name: {entry.name}")
+        by_name[entry.name.casefold()] = entry
 
     records = list(by_name.values())
+    if len(records) != 128:
+        raise ValueError(f"Expected 128 ST5-HEK1 catalog entries, found {len(records)}")
     _catalog_records = records
     _catalog_by_pdb = pdb_lookup
     logger.info("Catalog loaded: %d entries, %d PDB structures indexed", len(records), len(pdb_lookup))
@@ -576,7 +567,7 @@ class ReferenceTableResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-#   Aligned structures (Zenodo 20328414)
+#   Canonical aligned structures (Zenodo 21473640)
 # ---------------------------------------------------------------------------
 _structures_manifest_cache: Optional[List["StructureManifestEntry"]] = None
 _catalog_by_short_name: Dict[str, "CatalogEntry"] = {}
@@ -588,32 +579,35 @@ def _build_catalog_name_index():
         return
     try:
         for e in _load_catalog():
-            _catalog_by_short_name[e.name.lower()] = e
+            key = re.sub(r"_+", "_", e.name.casefold()).rstrip("_")
+            if key in _catalog_by_short_name:
+                raise ValueError(f"Ambiguous normalized catalog name: {e.name}")
+            _catalog_by_short_name[key] = e
     except Exception as e:
         logger.warning("Catalog name index unavailable: %s", e)
 
 
 def _structure_metadata(structure_id: str, structure_type: str) -> Optional["CatalogEntry"]:
-    """Join a structure_id to a catalog entry.
-
-    Experimental: structure_id is a lowercase PDB id (e.g. '1c3w') — match via pdb_id index.
-    Predicted: structure_id is '<protein>_model_0' — strip suffix and match by name.
-    """
+    """Join every canonical structure identifier to its ST5 property row."""
     try:
         _load_catalog()
         _build_catalog_name_index()
     except Exception:
         return None
-    if structure_type == "experimental":
-        return _catalog_by_pdb.get(structure_id.lower())
-    # predicted: strip _model_N suffix
+    direct_pdb = _catalog_by_pdb.get(structure_id.casefold())
+    if direct_pdb is not None:
+        return direct_pdb
+    if structure_id in {"TARA_A", "TARA_B"}:
+        return _catalog_by_pdb.get("7pl9")
+
     base = structure_id
     for suffix in ("_model_0", "_model_1", "_model_2", "_model_3"):
-        if base.endswith(suffix):
+        if base.casefold().endswith(suffix):
             base = base[: -len(suffix)]
             break
-    base = base.rstrip("_")
-    return _catalog_by_short_name.get(base.lower())
+    base = re.sub(r"_J\d+_refine\d+$", "", base, flags=re.IGNORECASE)
+    key = re.sub(r"_+", "_", base.casefold()).rstrip("_")
+    return _catalog_by_short_name.get(key)
 
 
 def _load_structure_manifest() -> List["StructureManifestEntry"]:
@@ -628,17 +622,19 @@ def _load_structure_manifest() -> List["StructureManifestEntry"]:
         sid = str(row["structure_id"])
         stype = str(row["structure_type"])
         meta = _structure_metadata(sid, stype)
+        if meta is None:
+            raise ValueError(f"No unambiguous ST5 property join for structure {sid}")
         out.append(StructureManifestEntry(
             structure_id=sid,
             structure_type=stype,
             n_atoms=int(row["n_atoms"]),
             n_grn_residues=int(row["n_grn_residues"]),
-            name=meta.name if meta else sid,
-            display_name=(meta.display_name if meta else None),
-            species=(meta.species if meta else None),
-            function=(meta.function if meta else None),
-            function_detail=(meta.function_detail if meta else None),
-            pdb_id=(meta.pdb_id if meta else (sid.upper() if stype == "experimental" else None)),
+            name=meta.name,
+            display_name=meta.display_name,
+            species=meta.species,
+            function=meta.function,
+            function_detail=meta.function_detail,
+            pdb_id=meta.pdb_id,
         ))
     _structures_manifest_cache = out
     logger.info("Structure manifest loaded: %d entries", len(out))
@@ -660,6 +656,24 @@ def _atom_pdb_line(serial, atom_name, res_name3l, chain, resnum, x, y, z, occ, b
     )
 
 
+@lru_cache(maxsize=1)
+def _reference_residue_lookup() -> Dict[str, Dict[str, str]]:
+    """Return canonical one-letter residues keyed by structure and GRN."""
+
+    reference = pd.read_csv(
+        REFERENCE_CSV, dtype=str, keep_default_na=False
+    ).set_index("structure_id")
+    lookup: Dict[str, Dict[str, str]] = {}
+    for structure_id, row in reference.iterrows():
+        residues: Dict[str, str] = {}
+        for grn, cell in row.items():
+            match = re.fullmatch(r"([A-Z])-?\d+", str(cell).strip())
+            if match:
+                residues[str(grn)] = match.group(1)
+        lookup[str(structure_id)] = residues
+    return lookup
+
+
 @lru_cache(maxsize=32)
 def _load_structure(structure_id: str) -> Tuple[str, Dict[int, str], Dict[str, StructureGRNResidue]]:
     """Read a structure's gzipped CSV, return (pdb_string, residue_to_grn, grn_to_residue).
@@ -671,28 +685,42 @@ def _load_structure(structure_id: str) -> Tuple[str, Dict[int, str], Dict[str, S
     if not path.exists():
         raise FileNotFoundError(f"Structure {structure_id} not found in aligned bundle")
     with gzip.open(path, "rt") as fh:
-        df = pd.read_csv(fh)
+        # GRNs such as 1.50 must remain strings. Pandas otherwise infers an
+        # all-numeric structure such as 9JWS as floats and silently loses the
+        # labels (1.50 -> 1.5).
+        df = pd.read_csv(fh, dtype=str, keep_default_na=False)
+    reference_residues = _reference_residue_lookup()
+    if structure_id not in reference_residues:
+        raise ValueError(f"Structure {structure_id} has no canonical GRN reference row")
+    expected_residue = reference_residues[structure_id]
     lines: List[str] = []
     res_to_grn: Dict[int, str] = {}
     grn_to_residue: Dict[str, StructureGRNResidue] = {}
     for _, row in df.iterrows():
+        canonical_resnum = pd.to_numeric(row.get("auth_seq_id"), errors="coerce")
+        if pd.isna(canonical_resnum):
+            # Unaligned construct tags deliberately have no canonical source
+            # position and therefore cannot participate in the GRN viewer.
+            continue
         serial = int(row["atom_id"])
         atom_name = str(row["atom_name"])
         res3 = str(row["res_name3l"]) if not pd.isna(row.get("res_name3l")) else "UNK"
         chain = str(row.get("auth_chain_id") or "A")
-        resnum = int(row["auth_seq_id"])
+        resnum = int(canonical_resnum)
         x = float(row["x"]); y = float(row["y"]); z = float(row["z"])
         occ = float(row.get("occupancy") or 1.0) if not pd.isna(row.get("occupancy")) else 1.0
         bfac = float(row.get("b_factor") or 0.0) if not pd.isna(row.get("b_factor")) else 0.0
         element = str(row.get("element") or atom_name[:1])
         is_het = str(row.get("group", "ATOM")).upper() == "HETATM"
         lines.append(_atom_pdb_line(serial, atom_name, res3, chain, resnum, x, y, z, occ, bfac, element, is_het))
-        grn = row.get("grn")
-        if isinstance(grn, str) and grn and not pd.isna(grn):
+        grn = str(row.get("grn", "")).strip()
+        if grn:
             res_to_grn[resnum] = grn
             if grn not in grn_to_residue:
                 res1_raw = row.get("res_name1l")
                 res1 = (str(res1_raw).strip() if not pd.isna(res1_raw) else "X") or "X"
+                if res1 == "X":
+                    res1 = expected_residue.get(grn, res1)
                 grn_to_residue[grn] = StructureGRNResidue(resi=resnum, res1=res1[:1])
     lines.append("END")
     return "\n".join(lines), res_to_grn, grn_to_residue
@@ -703,7 +731,15 @@ def _load_structure(structure_id: str) -> Tuple[str, Dict[int, str], Dict[str, S
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "groundtruth": {
+            "doi": GROUNDTRUTH_DOI,
+            "schema": GROUNDTRUTH["schema"],
+            "created_at": GROUNDTRUTH["created_at"],
+            "counts": GROUNDTRUTH["counts"],
+        },
+    }
 
 
 @app.get("/reference", response_model=ReferenceTableResponse)
@@ -721,15 +757,7 @@ def get_reference(min_occupancy: float = 0.1):
     enriched_rows = []
     for row in table["rows"]:
         name = row["name"]
-        meta = _catalog_by_pdb.get(name.lower())
-        if meta is None:
-            base = name
-            for suffix in ("_model_0", "_model_1", "_model_2", "_model_3"):
-                if base.endswith(suffix):
-                    base = base[: -len(suffix)]
-                    break
-            base = base.rstrip("_")
-            meta = _catalog_by_short_name.get(base.lower())
+        meta = _structure_metadata(name, "experimental" if name.casefold() in _catalog_by_pdb else "predicted")
         enriched_rows.append(ReferenceRow(name=name, values=row["values"], metadata=meta))
     return ReferenceTableResponse(columns=table["columns"], rows=enriched_rows)
 
@@ -776,8 +804,8 @@ def get_structure(structure_id: str):
     )
 
 
-GRN_FUNCTIONS_PATH = Path(__file__).parent / "data" / "grn_function_cards_v2.csv"
-GRN_FUNCTIONS_SOURCE = "grn_function_cards_v2_ST1_UTF8_HEK2.xlsx"
+GRN_FUNCTIONS_PATH = GROUNDTRUTH_DIR / "function_cards.csv"
+GRN_FUNCTIONS_SOURCE = f"{GROUNDTRUTH_DOI}: function_cards.csv"
 
 
 @app.get("/grn-functions", response_model=GRNFunctionsResponse)

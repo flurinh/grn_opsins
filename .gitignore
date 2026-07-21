@@ -45,6 +45,7 @@ backend/data/mogrn_annotated_aligned/
 backend/data/property/
 backend/data/curated_grn/
 backend/data/mo_pred/
+backend/data/grn_opsins_groundtruth/
 
 # Scratch / paused-session notes
 STATUS.md

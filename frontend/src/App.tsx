@@ -1735,23 +1735,18 @@ function AboutModal({ onClose }: { onClose: () => void }) {
         <section className="modal-section">
           <p className="modal-cite-label">Data</p>
           <p className="modal-cite-body">
-            Catalog and aligned-structure data: Zenodo records{" "}
+            Canonical catalog, GRN reference, function cards, and aligned
+            structures: Zenodo record{" "}
             <a
-              href="https://doi.org/10.5281/zenodo.18147121"
+              href="https://doi.org/10.5281/zenodo.21473640"
               target="_blank"
               rel="noopener noreferrer"
             >
-              10.5281/zenodo.18147121
+              10.5281/zenodo.21473640
             </a>{" "}
-            and{" "}
-            <a
-              href="https://doi.org/10.5281/zenodo.20328414"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              10.5281/zenodo.20328414
-            </a>{" "}
-            (CC-BY-4.0). Backend uses the{" "}
+            (CC-BY-4.0). The website validates and loads this single
+            ground-truth bundle without legacy runtime fallbacks. Backend uses
+            the{" "}
             <a
               href="https://github.com/flurinh/protos"
               target="_blank"
@@ -2194,7 +2189,11 @@ function StructureView({
         <div className="struct-viewer-wrap">
           <div ref={containerRef} className="struct-viewer" />
           {overlayLegend && (
-            <div className="struct-viewer-legend" role="legend">
+            <div
+              className="struct-viewer-legend"
+              role="group"
+              aria-label="Selected structure legend"
+            >
               {overlayLegend.map((o) => (
                 <div key={o.id} className="struct-viewer-legend-item" title={o.name}>
                   <span
