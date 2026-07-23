@@ -10,6 +10,9 @@ ENV REACT_APP_API_URL=$REACT_APP_API_URL
 RUN npm run build
 
 FROM nginx:alpine
+ARG SOURCE_REV=unknown
+LABEL org.opencontainers.image.revision="${SOURCE_REV}"
+
 COPY --from=build /app/build /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 

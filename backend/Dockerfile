@@ -31,11 +31,22 @@ COPY backend/protos_minimal_init.py ./protos/analysis/__init__.py
 
 COPY backend/groundtruth_bundle.py .
 COPY backend/fetch_groundtruth_bundle.py .
-RUN python fetch_groundtruth_bundle.py --output /app/data/grn_opsins_groundtruth
+
+# Release builds pass a unique token so Docker re-fetches the pinned Zenodo
+# artifact without invalidating the slower dependency-install layers above.
+ARG ZENODO_REFRESH_TOKEN=local
+ARG SOURCE_REV=unknown
+LABEL org.opencontainers.image.revision="${SOURCE_REV}" \
+      ch.psi.rhodo.zenodo-record="21473640"
+RUN echo "Fetching Zenodo bundle for ${ZENODO_REFRESH_TOKEN}" && \
+    python fetch_groundtruth_bundle.py --output /app/data/grn_opsins_groundtruth
 
 COPY backend/main.py .
 COPY backend/grn_cards.py .
 
 EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()" || exit 1
 
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

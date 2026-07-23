@@ -3,6 +3,9 @@ services:
     build:
       context: .
       dockerfile: backend/Dockerfile
+      args:
+        ZENODO_REFRESH_TOKEN: ${ZENODO_REFRESH_TOKEN:-local}
+        SOURCE_REV: ${SOURCE_REV:-unknown}
     ports:
       - "8000:8000"
     restart: unless-stopped
@@ -12,6 +15,7 @@ services:
       context: ./frontend
       args:
         REACT_APP_API_URL: /api
+        SOURCE_REV: ${SOURCE_REV:-unknown}
     ports:
       - "3000:80"
     depends_on:
