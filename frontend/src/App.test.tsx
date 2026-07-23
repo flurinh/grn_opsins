@@ -1,6 +1,6 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import App from './App';
+import App, { prependRetainedAnnotations } from './App';
 
 beforeEach(() => {
   global.fetch = jest.fn().mockResolvedValue({
@@ -131,6 +131,26 @@ test('shows a batch as query/reference pairs above the canonical table', async (
   rows = screen.getAllByRole('row');
   expect(rows).toHaveLength(6);
   expect(within(rows[5]).getByText('ref1')).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Clear annotations' }));
+  expect(screen.queryByText('Annotated · query-1')).not.toBeInTheDocument();
+});
+
+test('retains sequential annotations newest-first with stable unique names', () => {
+  const result = {
+    name: 'query',
+    sequence_length: 20,
+    alignment_reference: 'ref1',
+    annotations: [{ residue: 'G', position: 10, grn: '1.50' }],
+    columns: ['1.50'],
+    values: ['G10'],
+    missing_count: 19,
+  };
+
+  const retained = prependRetainedAnnotations([], [result]);
+  const next = prependRetainedAnnotations(retained, [result, result]);
+
+  expect(next.map((item) => item.name)).toEqual(['query_2', 'query_3', 'query']);
 });
 
 test('opens catalog names in the structure viewer and keeps references as plain text', async () => {

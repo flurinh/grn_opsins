@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +79,25 @@ def _require(condition: bool, message: str) -> None:
         raise GroundtruthBundleError(message)
 
 
+def _validate_reference_assignments(
+    columns: tuple[str, ...], rows: list[dict[str, str]]
+) -> None:
+    """Reject malformed non-gap residue assignments before they reach the app."""
+
+    _require(
+        len(columns) == len(set(columns)),
+        "grn_reference.csv has duplicate columns",
+    )
+    for row in rows:
+        structure_id = row.get("structure_id", "")
+        for grn in columns[1:]:
+            assignment = row.get(grn, "").strip()
+            _require(
+                assignment == "-" or re.fullmatch(r"[A-Z]-?\d+", assignment) is not None,
+                f"Malformed GRN assignment for {structure_id}/{grn}: {assignment!r}",
+            )
+
+
 def validate_groundtruth_bundle(root: Path) -> dict[str, Any]:
     """Validate *root* and return its trusted metadata and summary."""
 
@@ -134,6 +154,7 @@ def validate_groundtruth_bundle(root: Path) -> dict[str, Any]:
     _require(len(reference_rows) == 130, f"Expected 130 GRN reference rows, found {len(reference_rows)}")
     reference_ids = [row["structure_id"] for row in reference_rows]
     _require(len(reference_ids) == len(set(reference_ids)), "grn_reference.csv has duplicate structure_id values")
+    _validate_reference_assignments(reference_columns, reference_rows)
     _require({"TARA_A", "TARA_B"}.issubset(reference_ids), "GRN reference lacks separate TARA_A and TARA_B rows")
     reference_by_id = {row["structure_id"]: row for row in reference_rows}
     tara_a_count = sum(value != "-" for key, value in reference_by_id["TARA_A"].items() if key != "structure_id")

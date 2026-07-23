@@ -89,6 +89,21 @@ interface CombinedReferenceRow extends ReferenceRow {
   kind: "query" | "alignment-reference" | "canonical";
 }
 
+export function prependRetainedAnnotations(
+  retained: AnnotateResponse[],
+  incoming: AnnotateResponse[]
+): AnnotateResponse[] {
+  const usedNames = new Set(retained.map((result) => result.name));
+  const normalizedIncoming = incoming.map((result) => {
+    let name = result.name;
+    let counter = 2;
+    while (usedNames.has(name)) name = `${result.name}_${counter++}`;
+    usedNames.add(name);
+    return name === result.name ? result : { ...result, name };
+  });
+  return [...normalizedIncoming, ...retained];
+}
+
 // ---------------------------------------------------------------------------
 //  Sections — ordered list of all structural regions
 // ---------------------------------------------------------------------------
@@ -557,7 +572,6 @@ function App() {
     }
     setLoading(true);
     setError(null);
-    setBatchResults([]);
     setProgress("Aligning...");
 
     try {
@@ -574,7 +588,7 @@ function App() {
         throw new Error(d.detail || `Server error ${res.status}`);
       }
       const data: AnnotateResponse = await res.json();
-      setBatchResults([data]);
+      setBatchResults((retained) => prependRetainedAnnotations(retained, [data]));
     } catch (e: any) {
       setError(e.message || "Unknown error");
     } finally {
@@ -591,7 +605,6 @@ function App() {
     if (!file) return;
     setLoading(true);
     setError(null);
-    setBatchResults([]);
     setProgress(`Uploading ${file.name}...`);
 
     const formData = new FormData();
@@ -608,7 +621,7 @@ function App() {
       }
       const data = await res.json();
       const results: AnnotateResponse[] = data.results;
-      setBatchResults(results);
+      setBatchResults((retained) => prependRetainedAnnotations(retained, results));
     } catch (e: any) {
       setError(e.message || "Unknown error");
     } finally {
@@ -1230,6 +1243,14 @@ MSRRPWLLALALAVALAAGSAGASTGSDATVPVATQDGPDYVFHRAHERMLFQT...`}
                 {batchResults.length > 0 && (
                   <button className="btn-secondary" onClick={handleDownloadCSV}>
                     Download CSV
+                  </button>
+                )}
+                {batchResults.length > 0 && (
+                  <button
+                    className="btn-secondary"
+                    onClick={() => setBatchResults([])}
+                  >
+                    Clear annotations
                   </button>
                 )}
               </div>
